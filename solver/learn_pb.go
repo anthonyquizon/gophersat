@@ -119,7 +119,7 @@ func (s *Solver) cuttingPlanes(confl *Clause, lvl decLevel) (learned *Clause, pr
 			if s.reason[lit.Var()] == nil {
 				lvl--
 			}
-			s.model[lit.Var()] = 0
+			s.unsetLit(lit)
 			// s.trail = s.trail[:ptr]
 			ptr--
 			lit = s.trail[ptr]

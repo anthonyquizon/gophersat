@@ -63,6 +63,7 @@ type Solver struct {
 	wl            watcherList
 	trail         []Lit     // Current assignment stack
 	model         Model     // 0 means unbound, other value is a binding
+	litVal        []Status  // Status (Indet, Sat, Unsat) per literal (indexed by Lit)
 	lastModel     Model     // Placeholder for last model found, useful when looking for several models
 	activity      []float64 // How often each var is involved in conflicts
 	polarity      []bool    // Preferred sign for each var
@@ -81,9 +82,13 @@ type Solver struct {
 	hypothesis      []Lit   // Literals that are, ideally, true. Useful when trying to minimize a function.
 	localNbRestarts int     // How many restarts since Solve() was called?
 	varDecay        float64 // On each var decay, how much the varInc should be decayed
-	trailBuf        []int   // A buffer while cleaning bindings
-	pbSetBuf        []int   // A buffer to reduce allocation when performing cutting planes
-	pbSetBuf2       []int   // A buffer to reduce allocation when performing cutting planes
+	trailBuf        []int    // A buffer while cleaning bindings
+	pbSetBuf        []int    // A buffer to reduce allocation when performing cutting planes
+	pbSetBuf2       []int    // A buffer to reduce allocation when performing cutting planes
+	learnSeen       []uint32     // Stamp-based seen array for learnClause
+	learnStamp      uint32       // Current stamp for learnSeen
+	learnLits       []Lit        // Reusable buffer for learned clause literals
+	sorter          clauseSorter // Reusable sorter for learned clause literals
 }
 
 // New makes a solver, given a number of variables and a set of clauses.
@@ -105,6 +110,7 @@ func New(problem *Problem) *Solver {
 		status:          problem.Status,
 		trail:           make([]Lit, len(problem.Units), trailCap),
 		model:           problem.Model,
+		litVal:          make([]Status, nbVars*2),
 		activity:        make([]float64, nbVars),
 		polarity:        make([]bool, nbVars),
 		assumptions:     make([]bool, nbVars),
@@ -118,17 +124,26 @@ func New(problem *Problem) *Solver {
 		trailBuf:        make([]int, nbVars),
 		pbSetBuf:        make([]int, nbVars),
 		pbSetBuf2:       make([]int, nbVars),
+		learnSeen:       make([]uint32, nbVars),
+		learnLits:       make([]Lit, 0, 128),
 	}
 	s.resetOptimPolarity()
 	s.initOptimActivity()
 	s.initWatcherList(problem.Clauses)
 	s.varQueue = newQueue(s.activity)
-	for i, lit := range problem.Units {
-		if lit.IsPositive() {
-			s.model[lit.Var()] = 1
-		} else {
-			s.model[lit.Var()] = -1
+	for v, val := range problem.Model {
+		if val > 0 {
+			lit := Var(v).Lit()
+			s.litVal[lit] = Sat
+			s.litVal[lit^1] = Unsat
+		} else if val < 0 {
+			lit := Var(v).Lit()
+			s.litVal[lit] = Unsat
+			s.litVal[lit^1] = Sat
 		}
+	}
+	for i, lit := range problem.Units {
+		s.setLit(lit, 1)
 		s.trail[i] = lit
 	}
 	return s
@@ -142,10 +157,12 @@ func (s *Solver) newVar(v Var) {
 		// If the var already existed, do nothing
 		for i := s.nbVars; i < cnfVar; i++ {
 			s.model = append(s.model, 0)
+			s.litVal = append(s.litVal, Indet, Indet)
 			s.activity = append(s.activity, 0.)
 			s.polarity = append(s.polarity, false)
 			s.reason = append(s.reason, nil)
 			s.trailBuf = append(s.trailBuf, 0)
+			s.learnSeen = append(s.learnSeen, 0)
 		}
 		s.varQueue = newQueue(s.activity)
 		s.addVarWatcherList(v)
@@ -204,14 +221,19 @@ func (s *Solver) OutputModel() {
 // litStatus returns whether the literal is made true (Sat) or false (Unsat) by the
 // current bindings, or if it is unbounded (Indet).
 func (s *Solver) litStatus(l Lit) Status {
-	assign := s.model[l.Var()]
-	if assign == 0 {
-		return Indet
-	}
-	if assign > 0 == l.IsPositive() {
-		return Sat
-	}
-	return Unsat
+	return s.litVal[l]
+}
+
+func (s *Solver) setLit(l Lit, lvl decLevel) {
+	s.model[l.Var()] = lvlToSignedLvl(l, lvl)
+	s.litVal[l] = Sat
+	s.litVal[l^1] = Unsat
+}
+
+func (s *Solver) unsetLit(l Lit) {
+	s.model[l.Var()] = 0
+	s.litVal[l] = Indet
+	s.litVal[l^1] = Indet
 }
 
 func (s *Solver) varDecayActivity() {
@@ -222,13 +244,11 @@ func (s *Solver) varBumpActivity(v Var) {
 	// fmt.Printf("bumping var %d\n", v.Int())
 	s.activity[v] += s.varInc
 	if s.activity[v] > 1e100 { // Rescaling is needed to avoid overflowing
-		for i := range s.activity {
-			s.activity[i] *= 1e-100
-		}
+		scaleFloat64(s.activity, 1e-100)
 		s.varInc *= 1e-100
 	}
-	if s.varQueue.contains(int(v)) {
-		s.varQueue.decrease(int(v))
+	if s.varQueue.contains(int32(v)) {
+		s.varQueue.decrease(int32(v))
 	}
 }
 
@@ -288,62 +308,36 @@ func min[T number](a, b T) T {
 // TODO: check this method as it has a weird behavior regarding performance.
 // TODO: clean-up commented-out code and understand underlying performance pattern.
 func (s *Solver) cleanupBindings(lvl decLevel) {
-	i := 0
-	for i < len(s.trail) && abs(s.model[s.trail[i].Var()]) <= lvl {
-		i++
+	var i int
+	if !s.CuttingPlanes {
+		i = len(s.trail)
+		for i > 0 && abs(s.model[s.trail[i-1].Var()]) > lvl {
+			i--
+		}
+	} else {
+		for i < len(s.trail) && abs(s.model[s.trail[i].Var()]) <= lvl {
+			i++
+		}
 	}
-	/*
-		for j := len(s.trail) - 1; j >= i; j-- {
-				lit2 := s.trail[j]
-				v := lit2.Var()
-				s.model[v] = 0
-				if s.reason[v] != nil {
-					s.reason[v].unlock()
-					s.reason[v] = nil
-				}
-				s.polarity[v] = lit2.IsPositive()
-				if !s.varQueue.contains(int(v)) {
-					s.varQueue.insert(int(v))
-				}
-			}
-			s.trail = s.trail[:i]
-	*/
-	toInsert := s.trailBuf[:0] // make([]int, 0, len(s.trail)-i)
+	toInsert := s.trailBuf[:0]
 	for j := i; j < len(s.trail); j++ {
 		lit2 := s.trail[j]
 		v := lit2.Var()
-		s.model[v] = 0
+		s.unsetLit(lit2)
 		if s.reason[v] != nil {
 			s.reason[v].unlock()
 			s.reason[v] = nil
 		}
 		s.polarity[v] = lit2.IsPositive()
-		if !s.varQueue.contains(int(v)) {
+		if !s.varQueue.contains(int32(v)) {
 			toInsert = append(toInsert, int(v))
-			s.varQueue.insert(int(v))
+			s.varQueue.insert(int32(v))
 		}
 	}
 	s.trail = s.trail[:i]
-	for i := len(toInsert) - 1; i >= 0; i-- {
-		s.varQueue.insert(toInsert[i])
+	for k := len(toInsert) - 1; k >= 0; k-- {
+		s.varQueue.insert(int32(toInsert[k]))
 	}
-	/*for i := len(s.trail) - 1; i >= 0; i-- {
-		lit := s.trail[i]
-		v := lit.Var()
-		if abs(s.model[v]) <= lvl { // All lits in trail before here must keep their status.
-			s.trail = s.trail[:i+1]
-			break
-		}
-		s.model[v] = 0
-		if s.reason[v] != nil {
-			s.reason[v].unlock()
-			s.reason[v] = nil
-		}
-		s.polarity[v] = lit.IsPositive()
-		if !s.varQueue.contains(int(v)) {
-			s.varQueue.insert(int(v))
-		}
-	}*/
 	s.resetOptimPolarity()
 }
 
@@ -355,10 +349,10 @@ func backtrackData(c *Clause, model []decLevel) (btLevel decLevel, lit Lit) {
 }
 
 func (s *Solver) rebuildOrderHeap() {
-	ints := make([]int, s.nbVars)
+	ints := make([]int32, s.nbVars)
 	for v := 0; v < s.nbVars; v++ {
 		if s.model[v] == 0 {
-			ints = append(ints, int(v))
+			ints = append(ints, int32(v))
 		}
 	}
 	s.varQueue.build(ints)
@@ -400,7 +394,6 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 				s.lbdStats.addLbd(1)
 				s.cleanupBindings(1)
 				s.addLearnedUnit(unit)
-				s.model[unit.Var()] = lvlToSignedLvl(unit, 1)
 				if conflict = s.unifyLiteral(unit, 1); conflict != nil { // top-level conflict
 					return s.setUnsat()
 				}
@@ -463,7 +456,6 @@ func (s *Solver) propagateAndSearchPB(lit Lit, lvl decLevel) Status {
 						s.lbdStats.addLbd(1)
 						s.cleanupBindings(1)
 						s.addLearnedUnit(unit)
-						s.model[unit.Var()] = lvlToSignedLvl(unit, 1)
 						if conflict = s.unifyLiteral(unit, 1); conflict != nil { // top-level conflict
 							return s.setUnsat()
 						}
@@ -734,7 +726,7 @@ func (s *Solver) propagateUnits(units []Lit) {
 		s.lbdStats.addLbd(1)
 		s.Stats.NbUnitLearned++
 		s.cleanupBindings(1)
-		s.model[unit.Var()] = lvlToSignedLvl(unit, 1)
+		s.setLit(unit, 1)
 		if s.unifyLiteral(unit, 1) != nil {
 			s.status = Unsat
 			return

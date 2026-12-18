@@ -1,5 +1,7 @@
 package solver
 
+import "math"
+
 // computeLbd computes and sets c's LBD (Literal Block Distance).
 func (c *Clause) computeLbd(model Model) {
 	c.setLbd(1)
@@ -15,28 +17,25 @@ func (c *Clause) computeLbd(model Model) {
 
 // addClauseLits is a helper function for learnClause.
 // It deals with lits from the conflict clause.
-func (s *Solver) addClauseLits(confl *Clause, lvl decLevel, met, metLvl []bool, lits *[]Lit) int {
+func (s *Solver) addClauseLits(confl *Clause, lvl decLevel, seen []uint32, stamp, stampLvl uint32, lits []Lit) ([]Lit, int) {
 	nbLvl := 0
-	for i := range confl.Len() {
-		l := confl.Get(i)
-		v := l.Var()
+	for _, l := range confl.lits {
 		if s.litStatus(l) != Unsat {
 			// In clauses where cardinality > 1, some lits might be true in the conflict clause: ignore them
 			continue
 		}
-		met[v] = true
+		v := l.Var()
 		s.varBumpActivity(v)
 		if abs(s.model[v]) == lvl {
-			metLvl[v] = true
+			seen[v] = stampLvl
 			nbLvl++
 		} else {
-			*lits = append(*lits, l)
+			seen[v] = stamp
+			lits = append(lits, l)
 		}
 	}
-	return nbLvl
+	return lits, nbLvl
 }
-
-var bufLits = make([]Lit, 10_000) // Buffer for lits in learnClause. Used to reduce allocations.
 
 // learnClause creates a conflict clause and returns either:
 // - the clause itself, if its len is at least 2,
@@ -44,57 +43,65 @@ var bufLits = make([]Lit, 10_000) // Buffer for lits in learnClause. Used to red
 // - a nil clause and -1, if the empty clause was learned.
 func (s *Solver) learnClause(confl *Clause, lvl decLevel) (learned *Clause, unit Lit) {
 	s.clauseBumpActivity(confl)
-	lits := bufLits[:1]             // Not 0: make room for asserting literal
-	buf := make([]bool, s.nbVars*2) // Buffer for met and metLvl; reduces allocs/deallocs
-	met := buf[:s.nbVars]           // List of all vars already met
-	metLvl := buf[s.nbVars:]        // List of all vars from current level to deal with
+	if s.learnStamp >= math.MaxUint32-2 {
+		clear(s.learnSeen)
+		s.learnStamp = 0
+	}
+	s.learnStamp += 2
+	stamp := s.learnStamp
+	stampLvl := stamp + 1
+	seen := s.learnSeen
+
+	lits := s.learnLits[:1] // Not 0: make room for asserting literal
 	// nbLvl is the nb of vars in lvl currently used
-	nbLvl := s.addClauseLits(confl, lvl, met, metLvl, &lits)
+	lits, nbLvl := s.addClauseLits(confl, lvl, seen, stamp, stampLvl, lits)
 	ptr := len(s.trail) - 1 // Pointer in propagation trail
 	for nbLvl > 1 {         // We will stop once we only have one lit from current level.
-		for !metLvl[s.trail[ptr].Var()] {
-			if abs(s.model[s.trail[ptr].Var()]) == lvl { // This var was deduced afterwards and was not a reason for the conflict
-				met[s.trail[ptr].Var()] = true
+		for seen[s.trail[ptr].Var()] != stampLvl {
+			vTrail := s.trail[ptr].Var()
+			if abs(s.model[vTrail]) == lvl { // This var was deduced afterwards and was not a reason for the conflict
+				seen[vTrail] = stamp
 			}
 			ptr--
 		}
 		v := s.trail[ptr].Var()
 		if s.assumptions[v] {
 			// Now we only have assumed lits: this is a top-level conflict
+			s.learnLits = lits[:0]
 			return nil, -1
 		}
 		ptr--
 		nbLvl--
 		if reason := s.reason[v]; reason != nil {
 			s.clauseBumpActivity(reason)
-			for i := range reason.Len() {
-				lit := reason.Get(i)
-				if v2 := lit.Var(); !met[v2] {
+			for _, lit := range reason.lits {
+				if v2 := lit.Var(); seen[v2] < stamp {
 					if s.litStatus(lit) != Unsat { // In clauses where cardinality > 1, some lits might be true in the conflict clause: ignore them
 						continue
 					}
-					met[v2] = true
 					s.varBumpActivity(v2)
 					if abs(s.model[v2]) == lvl {
-						metLvl[v2] = true
+						seen[v2] = stampLvl
 						nbLvl++
 					} else {
+						seen[v2] = stamp
 						lits = append(lits, lit)
 					}
 				}
 			}
 		}
 	}
-	for _, l := range s.trail { // Look for last lit from lvl and use it as asserting lit
-		if metLvl[l.Var()] {
+	for j := ptr; j >= 0; j-- { // Look for last lit from lvl and use it as asserting lit
+		if l := s.trail[j]; seen[l.Var()] == stampLvl {
 			lits[0] = l.Negation()
 			break
 		}
 	}
 	s.varDecayActivity()
 	s.clauseDecayActivity()
-	sortLiterals(lits, s.model)
-	sz := s.minimizeLearned(met, lits)
+	s.sortLiterals(lits)
+	sz := s.minimizeLearned(seen, stamp, lits)
+	s.learnLits = lits[:0]
 	if sz == 1 {
 		// fmt.Printf("learned unit %d, trail is %s\n", lits[0].Int(), s.trailString())
 		return nil, lits[0]
@@ -109,16 +116,15 @@ func (s *Solver) learnClause(confl *Clause, lvl decLevel) (learned *Clause, unit
 
 // minimizeLearned reduces (if possible) the length of the learned clause and returns the size
 // of the new list of lits.
-func (s *Solver) minimizeLearned(met []bool, learned []Lit) int {
+func (s *Solver) minimizeLearned(seen []uint32, stamp uint32, learned []Lit) int {
 	sz := 1
 	for i := 1; i < len(learned); i++ {
 		if reason := s.reason[learned[i].Var()]; reason == nil {
 			learned[sz] = learned[i]
 			sz++
 		} else {
-			for k := range reason.Len() {
-				lit := reason.Get(k)
-				if !met[lit.Var()] /*&& abs(s.model[lit.Var()]) > 1*/ {
+			for _, lit := range reason.lits {
+				if seen[lit.Var()] < stamp {
 					learned[sz] = learned[i]
 					sz++
 					break

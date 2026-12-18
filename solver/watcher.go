@@ -20,6 +20,8 @@ type watcherList struct {
 	wlistCardAMO [][]*Clause // For each literal, a list of cardinality constraints where card = length - 1, meaning any false literal propagates all others.
 	origClauses  []*Clause   // All the problem clauses.
 	learned      []*Clause
+	hasPb        bool // True if any PB or general cardinality constraint has been watched
+	hasCardAMO   bool // True if any AMO cardinality constraint has been watched
 }
 
 // initWatcherList makes a new watcherList for the solver.
@@ -94,6 +96,7 @@ func (s *Solver) watchClause(c *Clause) {
 		if card == c.Len()+1 {
 			s.watchCardAMO(c, card)
 		} else {
+			s.wl.hasPb = true
 			// log.Printf("watching cardinality %s", c.PBString())
 			for i := 0; i < c.Cardinality()+1; i++ {
 				lit := c.Get(i)
@@ -121,6 +124,7 @@ func (s *Solver) watchClause(c *Clause) {
 }
 
 func (s *Solver) watchPB(c *Clause) {
+	s.wl.hasPb = true
 	// log.Printf("watching PB %s", c.PBString())
 	goal := c.Weight(0) + c.Cardinality() // We'll keep watching vars until the max weight at least reaches this value
 	sum := 0
@@ -137,6 +141,7 @@ func (s *Solver) watchPB(c *Clause) {
 }
 
 func (s *Solver) watchCardAMO(c *Clause, card int) {
+	s.wl.hasCardAMO = true
 	// This is an AtMostOne constraint. At most one of the literals is false.
 	// Any falsified literal propagates all other lits.
 	// log.Printf("watching AMO %s", c.PBString())
@@ -255,7 +260,7 @@ func (s *Solver) addLearned(c *Clause) {
 
 // Adds the given unit literal to the model at the top level.
 func (s *Solver) addLearnedUnit(unit Lit) {
-	s.model[unit.Var()] = lvlToSignedLvl(unit, 1)
+	s.setLit(unit, 1)
 	if s.Certified {
 		if s.CertChan == nil {
 			fmt.Printf("%d 0\n", unit.Int())
@@ -287,36 +292,44 @@ func removeFrom(lst []*Clause, c *Clause) []*Clause {
 
 // Propagates literals in the trail starting from the ptrth, and returns a conflict clause, or nil if none arose.
 func (s *Solver) propagate(ptr int, lvl decLevel) *Clause {
+	litVal := s.litVal
+	wlistBin := s.wl.wlistBin
+	hasPb := s.wl.hasPb
+	hasCardAMO := s.wl.hasCardAMO
 	for ptr < len(s.trail) {
 		lit := s.trail[ptr]
 		// log.Printf("propagating %d", lit.Int())
-		for _, w := range s.wl.wlistBin[lit] {
-			v2 := w.other.Var()
-			if assign := s.model[v2]; assign == 0 { // Other was unbounded: propagate
+		for _, w := range wlistBin[lit] {
+			if st := litVal[w.other]; st == Indet { // Other was unbounded: propagate
+				v2 := w.other.Var()
 				s.reason[v2] = w.clause
-				s.model[v2] = lvlToSignedLvl(w.other, lvl)
+				s.setLit(w.other, lvl)
 				s.trail = append(s.trail, w.other)
-			} else if (assign > 0) != w.other.IsPositive() { // Conflict here
+			} else if st == Unsat { // Conflict here
 				return w.clause
 			}
 		}
 		if confl := s.simplifyPropClauses(lit, lvl); confl != nil {
 			return confl
 		}
-		for _, c := range s.wl.wlistPb[lit] {
-			if c.PseudoBoolean() {
-				if !s.simplifyPseudoBool(c, lvl) {
-					return c
-				}
-			} else {
-				if !s.simplifyCardConstr(c, lvl) {
-					return c
+		if hasPb {
+			for _, c := range s.wl.wlistPb[lit] {
+				if c.PseudoBoolean() {
+					if !s.simplifyPseudoBool(c, lvl) {
+						return c
+					}
+				} else {
+					if !s.simplifyCardConstr(c, lvl) {
+						return c
+					}
 				}
 			}
 		}
-		for _, c := range s.wl.wlistCardAMO[lit] {
-			if !s.simplifyCardAMOConstr(c, lvl) {
-				return c
+		if hasCardAMO {
+			for _, c := range s.wl.wlistCardAMO[lit] {
+				if !s.simplifyCardAMOConstr(c, lvl) {
+					return c
+				}
 			}
 		}
 		ptr++
@@ -327,14 +340,14 @@ func (s *Solver) propagate(ptr int, lvl decLevel) *Clause {
 
 // Unifies the given literal and returns a conflict clause, or nil if no conflict arose.
 func (s *Solver) unifyLiteral(lit Lit, lvl decLevel) *Clause {
-	s.model[lit.Var()] = lvlToSignedLvl(lit, lvl)
+	s.setLit(lit, lvl)
 	s.trail = append(s.trail, lit)
 	return s.propagate(len(s.trail)-1, lvl)
 }
 
 func (s *Solver) unifyLiterals(lits []Lit, lvl decLevel) *Clause {
 	for _, lit := range lits {
-		s.model[lit.Var()] = lvlToSignedLvl(lit, lvl)
+		s.setLit(lit, lvl)
 		s.trail = append(s.trail, lit)
 	}
 	for i := range lits {
@@ -350,36 +363,41 @@ func (s *Solver) propagateUnit(c *Clause, lvl decLevel, unit Lit) {
 	v := unit.Var()
 	s.reason[v] = c
 	c.lock()
-	s.model[v] = lvlToSignedLvl(unit, lvl)
+	s.setLit(unit, lvl)
 	s.trail = append(s.trail, unit)
 }
 
 func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) *Clause {
-	wl := s.wl.wlist[lit]
+	litVal := s.litVal
+	negLit := lit.Negation()
+	wlist := s.wl.wlist
+	wl := wlist[lit]
 	j := 0
 	for i, w := range wl {
-		if s.litStatus(w.other) == Sat { // blocking literal is SAT? Don't explore clause!
+		if litVal[w.other] == Sat { // blocking literal is SAT? Don't explore clause!
 			wl[j] = w
 			j++
 			continue
 		}
 		c := w.clause
-		// make sure c.Second() is lit
-		if c.First() == lit.Negation() {
-			c.swap(0, 1)
+		lits := c.lits
+		// make sure lits[1] is negLit
+		if lits[0] == negLit {
+			lits[0], lits[1] = lits[1], lits[0]
 		}
-		w2 := watcher{clause: c, other: c.First()}
-		firstStatus := s.litStatus(c.First())
+		first := lits[0]
+		w2 := watcher{clause: c, other: first}
+		firstStatus := litVal[first]
 		if firstStatus == Sat { // Clause is already sat
 			wl[j] = w2
 			j++
 		} else {
 			found := false
-			for k := 2; k < c.Len(); k++ {
-				if litK := c.Get(k); s.litStatus(litK) != Unsat {
-					c.swap(1, k)
+			for k := 2; k < len(lits); k++ {
+				if litK := lits[k]; litVal[litK] != Unsat {
+					lits[1], lits[k] = litK, lits[1]
 					neg := litK.Negation()
-					s.wl.wlist[neg] = append(s.wl.wlist[neg], w2)
+					wlist[neg] = append(wlist[neg], w2)
 					found = true
 					break
 				}
@@ -389,14 +407,14 @@ func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) *Clause {
 				j++
 				if firstStatus == Unsat {
 					copy(wl[j:], wl[i+1:]) // Keep remaining clauses
-					s.wl.wlist[lit] = wl[:len(wl)-((i+1)-j)]
+					wlist[lit] = wl[:len(wl)-((i+1)-j)]
 					return c
 				}
-				s.propagateUnit(c, lvl, c.First())
+				s.propagateUnit(c, lvl, first)
 			}
 		}
 	}
-	s.wl.wlist[lit] = wl[:j]
+	wlist[lit] = wl[:j]
 	return nil
 }
 

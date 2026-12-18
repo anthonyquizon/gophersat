@@ -25,104 +25,125 @@ package solver
 
 type queue struct {
 	activity []float64 // Activity of each variable. This should be the solver's slice, not a copy.
-	content  []int     // Actual content.
-	indices  []int     // Reverse queue, i.e position of each item in content; -1 means absence.
+	content  []int32   // Actual content.
+	indices  []int32   // Reverse queue, i.e position of each item in content; -1 means absence.
 }
 
 func newQueue(activity []float64) queue {
+	n := len(activity)
 	q := queue{
 		activity: activity,
+		content:  make([]int32, 0, n),
+		indices:  make([]int32, 0, n),
 	}
-	for i := range q.activity {
-		q.insert(i)
+	for i := range n {
+		q.insert(int32(i))
 	}
 	return q
 }
 
-func (q *queue) lt(i, j int) bool {
-	return q.activity[i] > q.activity[j]
-}
-
 // Traversal functions.
-func left(i int) int   { return i*2 + 1 }
-func right(i int) int  { return (i + 1) * 2 }
-func parent(i int) int { return (i - 1) >> 1 }
+func left(i int32) int32   { return i*2 + 1 }
+func right(i int32) int32  { return (i + 1) * 2 }
+func parent(i int32) int32 { return (i - 1) >> 1 }
 
-func (q *queue) percolateUp(i int) {
-	x := q.content[i]
-	p := parent(i)
-	for i != 0 && q.lt(x, q.content[p]) {
-		q.content[i] = q.content[p]
-		q.indices[q.content[p]] = i
-		i = p
-		p = parent(p)
-	}
-	q.content[i] = x
-	q.indices[x] = i
-}
-
-func (q *queue) percolateDown(i int) {
-	x := q.content[i]
-	for left(i) < len(q.content) {
-		var child int
-		if right(i) < len(q.content) && q.lt(q.content[right(i)], q.content[left(i)]) {
-			child = right(i)
-		} else {
-			child = left(i)
-		}
-		if !q.lt(q.content[child], x) {
+func (q *queue) percolateUp(i int32) {
+	content := q.content
+	indices := q.indices
+	activity := q.activity
+	x := content[i]
+	actX := activity[x]
+	for i != 0 {
+		p := (i - 1) >> 1
+		cp := content[p]
+		if actX <= activity[cp] {
 			break
 		}
-		q.content[i] = q.content[child]
-		q.indices[q.content[i]] = i
-		i = child
+		content[i] = cp
+		indices[cp] = i
+		i = p
 	}
-	q.content[i] = x
-	q.indices[x] = i
+	content[i] = x
+	indices[x] = i
+}
+
+func (q *queue) percolateDown(i int32) {
+	content := q.content
+	indices := q.indices
+	activity := q.activity
+	n := int32(len(content))
+	x := content[i]
+	actX := activity[x]
+	for {
+		c := i*2 + 1
+		if c >= n {
+			break
+		}
+		cc := content[c]
+		actC := activity[cc]
+		if r := c + 1; r < n {
+			cr := content[r]
+			if actR := activity[cr]; actR > actC {
+				c = r
+				cc = cr
+				actC = actR
+			}
+		}
+		if actC <= actX {
+			break
+		}
+		content[i] = cc
+		indices[cc] = i
+		i = c
+	}
+	content[i] = x
+	indices[x] = i
 }
 
 func (q *queue) empty() bool { return len(q.content) == 0 }
 
-func (q *queue) contains(n int) bool {
-	return n < len(q.indices) && q.indices[n] >= 0
+func (q *queue) contains(n int32) bool {
+	return int(n) < len(q.indices) && q.indices[n] >= 0
 }
 
-func (q *queue) decrease(n int) {
+func (q *queue) decrease(n int32) {
 	q.percolateUp(q.indices[n])
 }
 
-func (q *queue) insert(n int) {
-	for i := len(q.indices); i <= n; i++ {
+func (q *queue) insert(n int32) {
+	for len(q.indices) <= int(n) {
 		q.indices = append(q.indices, -1)
 	}
-	q.indices[n] = len(q.content)
+	q.indices[n] = int32(len(q.content))
 	q.content = append(q.content, n)
 	q.percolateUp(q.indices[n])
 }
 
-func (q *queue) removeMin() int {
+func (q *queue) removeMin() int32 {
 	x := q.content[0]
-	q.content[0] = q.content[len(q.content)-1]
-	q.indices[q.content[0]] = 0
+	last := len(q.content) - 1
+	first := q.content[last]
+	q.content[0] = first
+	q.indices[first] = 0
 	q.indices[x] = -1
-	q.content = q.content[:len(q.content)-1]
-	if len(q.content) > 1 {
+	q.content = q.content[:last]
+	if last > 1 {
 		q.percolateDown(0)
 	}
 	return x
 }
 
 // Rebuild the heap from scratch, using the elements in 'ns':
-func (q *queue) build(ns []int) {
-	for i := range q.content {
-		q.indices[q.content[i]] = -1
+func (q *queue) build(ns []int32) {
+	for _, v := range q.content {
+		q.indices[v] = -1
 	}
 	q.content = q.content[:0]
 	for i, val := range ns {
-		q.indices[val] = i
+		q.indices[val] = int32(i)
 		q.content = append(q.content, val)
 	}
 	for i := len(q.content)/2 - 1; i >= 0; i-- {
-		q.percolateDown(i)
+		q.percolateDown(int32(i))
 	}
 }

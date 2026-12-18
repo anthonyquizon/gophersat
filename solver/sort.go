@@ -17,7 +17,8 @@ func (cs *clauseSorter) Swap(i, j int) { cs.lits[i], cs.lits[j] = cs.lits[j], cs
 
 // sortLiterals sorts the literals depending on the decision level they were bound
 // i.e. abs(model[lits[i]]) <= abs(model[lits[i+1]]).
-func sortLiterals(lits []Lit, model []decLevel) {
-	cs := &clauseSorter{lits, model}
-	sort.Sort(cs)
+func (s *Solver) sortLiterals(lits []Lit) {
+	s.sorter.lits = lits
+	s.sorter.model = s.model
+	sort.Sort(&s.sorter)
 }
