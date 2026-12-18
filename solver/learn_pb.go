@@ -98,13 +98,32 @@ func (pb *pbSet) falsifies(lit Lit) bool {
 	return (w < 0) == lit.IsPositive()
 }
 
+func (s *Solver) clauseFromRef(ref clauseRef, v Var) *Clause {
+	if ref == nullRef {
+		return nil
+	}
+	if ref&pbRefMask != 0 {
+		return s.wl.pbClauses[ref&refMask]
+	}
+	if ref&binRefMask != 0 {
+		return NewClause([]Lit{v.SignedLit(s.model[v] < 0), Lit(ref & ^binRefMask)})
+	}
+	arena := s.wl.arena
+	sz := arena[ref+2]
+	lits := make([]Lit, sz)
+	for i := range sz {
+		lits[i] = Lit(arena[ref+3+i])
+	}
+	return NewClause(lits)
+}
+
 // cuttingPlanes learns a new PB constraint using the cutting plane resolution system.
 // This is usually less efficient than calling learnClause, but will dramatically improve
 // efficiency in corner cases, such as the pigeonhole problem.
 func (s *Solver) cuttingPlanes(confl *Clause, lvl decLevel) (learned *Clause, propagated []Lit, newLvl decLevel) {
 	// fmt.Printf("conflict at level %d! Constraint is: %s, trail is %s\n", lvl, confl.PBString(), s.trailString())
 	seen := make([]bool, s.nbVars) // Was the var seen in the resolution process, making it a candidate for bumping?
-	s.clauseBumpActivity(confl)
+	s.clauseBumpActivity(confl.ref)
 	for _, lit := range confl.lits {
 		seen[lit.Var()] = true
 	}
@@ -116,7 +135,7 @@ func (s *Solver) cuttingPlanes(confl *Clause, lvl decLevel) (learned *Clause, pr
 		}
 		lit := s.trail[ptr]
 		for !pb.falsifies(lit) {
-			if s.reason[lit.Var()] == nil {
+			if s.reasonRef[lit.Var()] == nullRef {
 				lvl--
 			}
 			s.unsetLit(lit)
@@ -127,15 +146,16 @@ func (s *Solver) cuttingPlanes(confl *Clause, lvl decLevel) (learned *Clause, pr
 		v := lit.Var()
 		s.varBumpActivity(v) // RoundingSAT's strategy: eliminated variables are bumped twice
 		pb.roundToOne(s, v)
-		reason := s.reason[v]
-		if reason == nil {
+		reasonRef := s.reasonRef[v]
+		if reasonRef == nullRef {
 			lvl--
 			continue
 		}
+		reason := s.clauseFromRef(reasonRef, v)
 		for _, lit := range reason.lits {
 			seen[lit.Var()] = true
 		}
-		s.clauseBumpActivity(reason)
+		s.clauseBumpActivity(reasonRef)
 		pb2 := s.pbSet(reason, s.pbSetBuf2)
 		pb2.roundToOne(s, v)
 		pb.clash(pb2)

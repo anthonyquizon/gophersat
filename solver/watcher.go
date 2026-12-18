@@ -2,26 +2,45 @@ package solver
 
 import (
 	"fmt"
+	"math"
 	"sort"
+	"strings"
+)
+
+type clauseRef = uint32
+
+const (
+	nullRef        clauseRef = 0
+	binConflictRef clauseRef = 1 // 5-word scratch slot: [1]=hdr, [2]=act, [3]=2, [4]=lit0, [5]=lit1
+	firstClauseRef clauseRef = 6
+	binRefMask     clauseRef = 1 << 31
+	pbRefMask      clauseRef = 1 << 30
+	refMask        clauseRef = pbRefMask - 1
 )
 
 type watcher struct {
-	other  Lit // Another lit from the clause
-	clause *Clause
+	other Lit       // Another lit from the clause
+	ref   clauseRef // Offset into watcherList.arena
 }
 
 // A watcherList is a structure used to store clauses and propagate unit literals efficiently.
 type watcherList struct {
 	nbMax        int         // Max # of learned clauses at current moment
 	idxReduce    int         // # of calls to reduce + 1
-	wlistBin     [][]watcher // For each literal, a list of binary clauses where its negation appears
-	wlist        [][]watcher // For each literal, a list of non-binary clauses where its negation appears at position 1 or 2
+	wlistBin     [][]Lit     // For each literal, a list of other literals in binary clauses where its negation appears
+	wlist        [][]watcher // For each literal, a list of non-binary clauses where its negation appears at position 0 or 1
 	wlistPb      [][]*Clause // For each literal, a list of PB or cardinality constraints.
 	wlistCardAMO [][]*Clause // For each literal, a list of cardinality constraints where card = length - 1, meaning any false literal propagates all others.
-	origClauses  []*Clause   // All the problem clauses.
-	learned      []*Clause
-	hasPb        bool // True if any PB or general cardinality constraint has been watched
-	hasCardAMO   bool // True if any AMO cardinality constraint has been watched
+	origClauses  []*Clause   // All the problem clauses (for PBString).
+	learned      []clauseRef // Learned propositional clauses in arena.
+	nbBinLearned int         // Number of inline binary learned clauses (never deleted, counted in reduceLearned).
+	learnedPB    []*Clause   // Learned PB clauses (CuttingPlanes mode).
+	pbClauses    []*Clause   // PB/Card clauses indexed by (ref & refMask) when ref&pbRefMask != 0.
+	arena        []uint32    // Flat clause arena: [hdr, activityBits, len, lit0, lit1, ...]
+	arenaScratch []uint32    // Scratch buffer for arena compaction.
+	deadWords    int         // Number of words belonging to deleted clauses in arena.
+	hasPb        bool        // True if any PB or general cardinality constraint has been watched
+	hasCardAMO   bool        // True if any AMO cardinality constraint has been watched
 }
 
 // initWatcherList makes a new watcherList for the solver.
@@ -29,14 +48,19 @@ func (s *Solver) initWatcherList(clauses []*Clause) {
 	nbMax := initNbMaxClauses
 	newClauses := make([]*Clause, len(clauses))
 	copy(newClauses, clauses)
+	// Estimate initial arena capacity from clauses
+	arenaCap := int(firstClauseRef) + len(clauses)*6
+	arena := make([]uint32, firstClauseRef, arenaCap)
+	arena[binConflictRef+2] = 2
 	s.wl = watcherList{
 		nbMax:        nbMax,
 		idxReduce:    1,
-		wlistBin:     make([][]watcher, s.nbVars*2),
+		wlistBin:     make([][]Lit, s.nbVars*2),
 		wlist:        make([][]watcher, s.nbVars*2),
 		wlistPb:      make([][]*Clause, s.nbVars*2),
 		wlistCardAMO: make([][]*Clause, s.nbVars*2),
 		origClauses:  newClauses,
+		arena:        arena,
 	}
 	for _, c := range clauses {
 		s.watchClause(c)
@@ -57,10 +81,10 @@ func (s *Solver) addVarWatcherList(v Var) {
 // appendClause appends the clause without checking whether the clause is already satisfiable, unit, or unsatisfiable.
 // To perform those checks, call s.AppendClause.
 // clause is supposed to be a problem clause, not a learned one.
-func (s *Solver) appendClause(clause *Clause) {
+func (s *Solver) appendClause(clause *Clause) clauseRef {
 	s.wl.origClauses = append(s.wl.origClauses, clause)
 	// log.Printf("appending (and watching) %s", clause.PBString())
-	s.watchClause(clause)
+	return s.watchClause(clause)
 }
 
 // bumpNbMax increases the max nb of clauses used.
@@ -75,24 +99,76 @@ func (s *Solver) postponeNbMax() {
 	s.wl.nbMax += incrPostponeNbMax
 }
 
-// Utilities for sorting according to clauses' LBD and activities.
+// Utilities for sorting learned clauseRefs according to LBD and activities.
 func (wl *watcherList) Len() int      { return len(wl.learned) }
 func (wl *watcherList) Swap(i, j int) { wl.learned[i], wl.learned[j] = wl.learned[j], wl.learned[i] }
 
 func (wl *watcherList) Less(i, j int) bool {
-	ci := wl.learned[i]
-	cj := wl.learned[j]
-	lbdI := ci.lbd()
-	lbdJ := cj.lbd()
+	ri := wl.learned[i]
+	rj := wl.learned[j]
+	lbdI := wl.arena[ri] & lbdMask
+	lbdJ := wl.arena[rj] & lbdMask
 	// Sort by lbd, break ties by activity
-	return lbdI > lbdJ || (lbdI == lbdJ && wl.learned[i].activity < wl.learned[j].activity)
+	return lbdI > lbdJ || (lbdI == lbdJ && math.Float32frombits(wl.arena[ri+1]) < math.Float32frombits(wl.arena[rj+1]))
 }
 
-// Watches the provided clause.
-func (s *Solver) watchClause(c *Clause) {
+func (wl *watcherList) allocClause(lits []Lit, learned bool) clauseRef {
+	ref := clauseRef(len(wl.arena))
+	var hdr uint32
+	if learned {
+		hdr = learnedMask
+	}
+	wl.arena = append(wl.arena, hdr, 0, uint32(len(lits)))
+	for _, l := range lits {
+		wl.arena = append(wl.arena, uint32(l))
+	}
+	return ref
+}
+
+func (s *Solver) lockRef(ref clauseRef) {
+	if ref >= firstClauseRef && ref&(binRefMask|pbRefMask) == 0 {
+		s.wl.arena[ref] |= lockedMask
+	} else if ref&pbRefMask != 0 {
+		s.wl.pbClauses[ref&refMask].lock()
+	}
+}
+
+func (s *Solver) unlockRef(ref clauseRef) {
+	if ref >= firstClauseRef && ref&(binRefMask|pbRefMask) == 0 {
+		s.wl.arena[ref] &^= lockedMask
+	} else if ref&pbRefMask != 0 {
+		s.wl.pbClauses[ref&refMask].unlock()
+	}
+}
+
+func (s *Solver) refString(ref clauseRef) string {
+	arena := s.wl.arena
+	sz := arena[ref+2]
+	parts := make([]string, sz+1)
+	for i := range sz {
+		parts[i] = fmt.Sprintf("%d", Lit(arena[ref+3+i]).Int())
+	}
+	parts[sz] = "0"
+	return strings.Join(parts, " ")
+}
+
+func (s *Solver) watchBinary(a, b Lit) {
+	s.wl.wlistBin[a.Negation()] = append(s.wl.wlistBin[a.Negation()], b)
+	s.wl.wlistBin[b.Negation()] = append(s.wl.wlistBin[b.Negation()], a)
+}
+
+// Watches the provided clause and returns its clauseRef (nullRef for binary clauses).
+func (s *Solver) watchClause(c *Clause) clauseRef {
 	if c.PseudoBoolean() {
+		ref := pbRefMask | clauseRef(len(s.wl.pbClauses))
+		c.ref = ref
+		s.wl.pbClauses = append(s.wl.pbClauses, c)
 		s.watchPB(c)
+		return ref
 	} else if card := c.Cardinality(); card > 1 {
+		ref := pbRefMask | clauseRef(len(s.wl.pbClauses))
+		c.ref = ref
+		s.wl.pbClauses = append(s.wl.pbClauses, c)
 		if card == c.Len()+1 {
 			s.watchCardAMO(c, card)
 		} else {
@@ -104,22 +180,21 @@ func (s *Solver) watchClause(c *Clause) {
 				s.wl.wlistPb[neg] = append(s.wl.wlistPb[neg], c)
 			}
 		}
+		return ref
 	} else if c.Len() == 2 {
 		// log.Printf("watching binary %s", c.PBString())
-		first := c.First()
-		second := c.Second()
-		neg0 := first.Negation()
-		neg1 := second.Negation()
-		s.wl.wlistBin[neg0] = append(s.wl.wlistBin[neg0], watcher{clause: c, other: second})
-		s.wl.wlistBin[neg1] = append(s.wl.wlistBin[neg1], watcher{clause: c, other: first})
+		s.watchBinary(c.First(), c.Second())
+		return nullRef
 	} else { // Regular, propositional clause
 		// log.Printf("watching regular %s", c.PBString())
+		ref := s.wl.allocClause(c.lits, c.Learned())
 		first := c.First()
 		second := c.Second()
 		neg0 := first.Negation()
 		neg1 := second.Negation()
-		s.wl.wlist[neg0] = append(s.wl.wlist[neg0], watcher{clause: c, other: second})
-		s.wl.wlist[neg1] = append(s.wl.wlist[neg1], watcher{clause: c, other: first})
+		s.wl.wlist[neg0] = append(s.wl.wlist[neg0], watcher{other: second, ref: ref})
+		s.wl.wlist[neg1] = append(s.wl.wlist[neg1], watcher{other: first, ref: ref})
+		return ref
 	}
 }
 
@@ -153,21 +228,21 @@ func (s *Solver) watchCardAMO(c *Clause, card int) {
 }
 
 // unwatch the given learned clause.
-// NOTE: since it is only called when c.lbd() > 2, we know for sure
-// that c is not a binary clause.
-// We also know for sure this is a propositional clause, since only those are learned.
-func (s *Solver) unwatchClause(c *Clause) {
-	for i := 0; i < 2; i++ {
-		neg := c.Get(i).Negation()
+// NOTE: since it is only called when lbd > 2, we know for sure
+// that ref is not a binary clause.
+// We also know for sure this is a propositional clause in arena.
+func (s *Solver) unwatchClauseRef(ref clauseRef) {
+	arena := s.wl.arena
+	for i := clauseRef(0); i < 2; i++ {
+		neg := Lit(arena[ref+3+i]).Negation()
+		w := s.wl.wlist[neg]
 		j := 0
-		length := len(s.wl.wlist[neg])
-		// We're looking for the index of the clause.
-		// This will panic if c is not in wlist[neg], but this shouldn't happen.
-		for s.wl.wlist[neg][j].clause != c {
+		for w[j].ref != ref {
 			j++
 		}
-		s.wl.wlist[neg][j] = s.wl.wlist[neg][length-1]
-		s.wl.wlist[neg] = s.wl.wlist[neg][:length-1]
+		last := len(w) - 1
+		w[j] = w[last]
+		s.wl.wlist[neg] = w[:last]
 	}
 }
 
@@ -193,62 +268,139 @@ func (s *Solver) unwatchPB(c *Clause) {
 
 // reduceLearned removes a few learned clauses that are deemed useless.
 func (s *Solver) reduceLearned() {
-	sort.Sort(&s.wl)
 	nbLearned := len(s.wl.learned)
-	length := nbLearned / 2
-	if s.wl.learned[length].lbd() <= 3 { // Lots of good clauses, postpone reduction
+	if nbLearned == 0 {
+		return
+	}
+	sort.Sort(&s.wl)
+	length := (nbLearned + s.wl.nbBinLearned) / 2
+	arena := s.wl.arena
+	if length >= nbLearned || arena[s.wl.learned[length]]&lbdMask <= 3 { // Lots of good clauses, postpone reduction
 		s.postponeNbMax()
 	}
-	nbRemoved := 0
-	for i := range length {
-		c := s.wl.learned[i]
-		if c.lbd() <= 2 || c.isLocked() {
+	limit := min(length, nbLearned)
+	j := 0
+	for i := range nbLearned {
+		ref := s.wl.learned[i]
+		hdr := arena[ref]
+		if i < limit && hdr&lbdMask > 2 && hdr&bothMasks != bothMasks {
+			s.Stats.NbDeleted++
+			s.unwatchClauseRef(ref)
+			arena[ref] = hdr | deletedMask
+			s.wl.deadWords += 3 + int(arena[ref+2])
+		} else {
+			s.wl.learned[j] = ref
+			j++
+		}
+	}
+	s.wl.learned = s.wl.learned[:j]
+	if s.wl.deadWords*2 > len(s.wl.arena) {
+		s.compactArena()
+	}
+}
+
+func (s *Solver) compactArena() {
+	arena := s.wl.arena
+	newArena := s.wl.arenaScratch[:0]
+	if cap(newArena) < len(arena)-s.wl.deadWords {
+		newArena = make([]uint32, firstClauseRef, len(arena)-s.wl.deadWords)
+	} else {
+		newArena = newArena[:firstClauseRef]
+	}
+	copy(newArena[:firstClauseRef], arena[:firstClauseRef])
+
+	read := uint32(firstClauseRef)
+	end := uint32(len(arena))
+	for read < end {
+		hdr := arena[read]
+		sz := arena[read+2]
+		words := 3 + sz
+		if hdr&deletedMask != 0 {
+			read += words
 			continue
 		}
-		nbRemoved++
-		s.Stats.NbDeleted++
-		s.wl.learned[i] = s.wl.learned[nbLearned-nbRemoved]
-		s.unwatchClause(c)
+		newRef := uint32(len(newArena))
+		newArena = append(newArena, arena[read:read+words]...)
+		arena[read+1] = newRef // Forwarding address in old arena's activity word
+		read += words
 	}
-	nbLearned -= nbRemoved
-	s.wl.learned = s.wl.learned[:nbLearned]
+
+	// Remap learned refs
+	for i, oldRef := range s.wl.learned {
+		s.wl.learned[i] = clauseRef(arena[oldRef+1])
+	}
+	// Remap watchers
+	for _, wl := range s.wl.wlist {
+		for k := range wl {
+			wl[k].ref = clauseRef(arena[wl[k].ref+1])
+		}
+	}
+	// Remap reasonRef for assigned variables on trail
+	for _, lit := range s.trail {
+		v := lit.Var()
+		r := s.reasonRef[v]
+		if r >= firstClauseRef && r&(binRefMask|pbRefMask) == 0 {
+			s.reasonRef[v] = clauseRef(arena[r+1])
+		}
+	}
+
+	s.wl.arena, s.wl.arenaScratch = newArena, arena[:0]
+	s.wl.deadWords = 0
 }
 
 type watcherListPB watcherList // A type synonymous to sort PB constraints a little more efficiently.
 
-func (wl *watcherListPB) Len() int      { return len(wl.learned) }
-func (wl *watcherListPB) Swap(i, j int) { wl.learned[i], wl.learned[j] = wl.learned[j], wl.learned[i] }
+func (wl *watcherListPB) Len() int      { return len(wl.learnedPB) }
+func (wl *watcherListPB) Swap(i, j int) { wl.learnedPB[i], wl.learnedPB[j] = wl.learnedPB[j], wl.learnedPB[i] }
 
 func (wl *watcherListPB) Less(i, j int) bool {
-	return wl.learned[i].activity < wl.learned[j].activity
+	return wl.learnedPB[i].activity < wl.learnedPB[j].activity
 }
 
 func (s *Solver) reduceLearnedPB() {
 	wlpb := watcherListPB(s.wl)
 	sort.Sort(&wlpb)
-	nbLearned := len(s.wl.learned)
+	nbLearned := len(s.wl.learnedPB)
 	length := nbLearned / 2
 	nbRemoved := 0
 	for i := range length {
-		c := s.wl.learned[i]
+		c := s.wl.learnedPB[i]
 		if c.isLocked() {
 			continue
 		}
 		nbRemoved++
 		s.Stats.NbDeleted++
-		s.wl.learned[i] = s.wl.learned[nbLearned-nbRemoved]
+		s.wl.learnedPB[i] = s.wl.learnedPB[nbLearned-nbRemoved]
 		s.unwatchPB(c)
 	}
 	nbLearned -= nbRemoved
-	s.wl.learned = s.wl.learned[:nbLearned]
+	s.wl.learnedPB = s.wl.learnedPB[:nbLearned]
 }
 
-// Adds the given learned clause and updates watchers.
-// If too many clauses have been learned yet, one will be removed.
-func (s *Solver) addLearned(c *Clause) {
-	s.wl.learned = append(s.wl.learned, c)
-	s.watchClause(c)
-	s.clauseBumpActivity(c)
+// Adds the given learned clause ref and updates watchers.
+func (s *Solver) addLearnedRef(ref clauseRef) {
+	s.wl.learned = append(s.wl.learned, ref)
+	arena := s.wl.arena
+	first := Lit(arena[ref+3])
+	second := Lit(arena[ref+4])
+	s.wl.wlist[first.Negation()] = append(s.wl.wlist[first.Negation()], watcher{other: second, ref: ref})
+	s.wl.wlist[second.Negation()] = append(s.wl.wlist[second.Negation()], watcher{other: first, ref: ref})
+	s.clauseBumpActivity(ref)
+	if s.Certified {
+		str := s.refString(ref)
+		if s.CertChan == nil {
+			fmt.Printf("%s\n", str)
+		} else {
+			s.CertChan <- str
+		}
+	}
+}
+
+// Adds the given learned PB clause and updates watchers.
+func (s *Solver) addLearnedPB(c *Clause) {
+	s.wl.learnedPB = append(s.wl.learnedPB, c)
+	ref := s.watchClause(c)
+	s.clauseBumpActivity(ref)
 	if s.Certified {
 		if s.CertChan == nil {
 			fmt.Printf("%s\n", c.CNF())
@@ -290,8 +442,8 @@ func removeFrom(lst []*Clause, c *Clause) []*Clause {
 	return lst[:last]
 }
 
-// Propagates literals in the trail starting from the ptrth, and returns a conflict clause, or nil if none arose.
-func (s *Solver) propagate(ptr int, lvl decLevel) *Clause {
+// Propagates literals in the trail starting from the ptrth, and returns a conflict clauseRef, or nullRef if none arose.
+func (s *Solver) propagate(ptr int, lvl decLevel) clauseRef {
 	litVal := s.litVal
 	wlistBin := s.wl.wlistBin
 	hasPb := s.wl.hasPb
@@ -299,28 +451,31 @@ func (s *Solver) propagate(ptr int, lvl decLevel) *Clause {
 	for ptr < len(s.trail) {
 		lit := s.trail[ptr]
 		// log.Printf("propagating %d", lit.Int())
-		for _, w := range wlistBin[lit] {
-			if st := litVal[w.other]; st == Indet { // Other was unbounded: propagate
-				v2 := w.other.Var()
-				s.reason[v2] = w.clause
-				s.setLit(w.other, lvl)
-				s.trail = append(s.trail, w.other)
+		for _, other := range wlistBin[lit] {
+			if st := litVal[other]; st == Indet { // Other was unbounded: propagate
+				v2 := other.Var()
+				s.reasonRef[v2] = binRefMask | clauseRef(lit.Negation())
+				s.setLit(other, lvl)
+				s.trail = append(s.trail, other)
 			} else if st == Unsat { // Conflict here
-				return w.clause
+				arena := s.wl.arena
+				arena[binConflictRef+3] = uint32(other)
+				arena[binConflictRef+4] = uint32(lit.Negation())
+				return binConflictRef
 			}
 		}
-		if confl := s.simplifyPropClauses(lit, lvl); confl != nil {
+		if confl := s.simplifyPropClauses(lit, lvl); confl != nullRef {
 			return confl
 		}
 		if hasPb {
 			for _, c := range s.wl.wlistPb[lit] {
 				if c.PseudoBoolean() {
 					if !s.simplifyPseudoBool(c, lvl) {
-						return c
+						return c.ref
 					}
 				} else {
 					if !s.simplifyCardConstr(c, lvl) {
-						return c
+						return c.ref
 					}
 				}
 			}
@@ -328,49 +483,57 @@ func (s *Solver) propagate(ptr int, lvl decLevel) *Clause {
 		if hasCardAMO {
 			for _, c := range s.wl.wlistCardAMO[lit] {
 				if !s.simplifyCardAMOConstr(c, lvl) {
-					return c
+					return c.ref
 				}
 			}
 		}
 		ptr++
 	}
 	// No unsat clause was met
-	return nil
+	return nullRef
 }
 
-// Unifies the given literal and returns a conflict clause, or nil if no conflict arose.
-func (s *Solver) unifyLiteral(lit Lit, lvl decLevel) *Clause {
+// Unifies the given literal and returns a conflict clauseRef, or nullRef if no conflict arose.
+func (s *Solver) unifyLiteral(lit Lit, lvl decLevel) clauseRef {
 	s.setLit(lit, lvl)
 	s.trail = append(s.trail, lit)
 	return s.propagate(len(s.trail)-1, lvl)
 }
 
-func (s *Solver) unifyLiterals(lits []Lit, lvl decLevel) *Clause {
+func (s *Solver) unifyLiterals(lits []Lit, lvl decLevel) clauseRef {
 	for _, lit := range lits {
 		s.setLit(lit, lvl)
 		s.trail = append(s.trail, lit)
 	}
 	for i := range lits {
-		if confl := s.propagate(len(s.trail)-len(lits)-i, lvl); confl != nil {
+		if confl := s.propagate(len(s.trail)-len(lits)-i, lvl); confl != nullRef {
 			return confl
 		}
 	}
-	return nil
+	return nullRef
+}
+
+func (s *Solver) propagateUnitRef(ref clauseRef, lvl decLevel, unit Lit) {
+	v := unit.Var()
+	s.reasonRef[v] = ref
+	s.lockRef(ref)
+	s.setLit(unit, lvl)
+	s.trail = append(s.trail, unit)
 }
 
 func (s *Solver) propagateUnit(c *Clause, lvl decLevel, unit Lit) {
-	// log.Printf("propagating unit %d", unit.Int())
 	v := unit.Var()
-	s.reason[v] = c
+	s.reasonRef[v] = c.ref
 	c.lock()
 	s.setLit(unit, lvl)
 	s.trail = append(s.trail, unit)
 }
 
-func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) *Clause {
+func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) clauseRef {
 	litVal := s.litVal
 	negLit := lit.Negation()
 	wlist := s.wl.wlist
+	arena := s.wl.arena
 	wl := wlist[lit]
 	j := 0
 	for i, w := range wl {
@@ -379,14 +542,14 @@ func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) *Clause {
 			j++
 			continue
 		}
-		c := w.clause
-		lits := c.lits
+		ref := w.ref
+		lits := arena[ref+3 : ref+3+arena[ref+2]]
 		// make sure lits[1] is negLit
-		if lits[0] == negLit {
+		if lits[0] == uint32(negLit) {
 			lits[0], lits[1] = lits[1], lits[0]
 		}
-		first := lits[0]
-		w2 := watcher{clause: c, other: first}
+		first := Lit(lits[0])
+		w2 := watcher{other: first, ref: ref}
 		firstStatus := litVal[first]
 		if firstStatus == Sat { // Clause is already sat
 			wl[j] = w2
@@ -394,8 +557,8 @@ func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) *Clause {
 		} else {
 			found := false
 			for k := 2; k < len(lits); k++ {
-				if litK := lits[k]; litVal[litK] != Unsat {
-					lits[1], lits[k] = litK, lits[1]
+				if litK := Lit(lits[k]); litVal[litK] != Unsat {
+					lits[1], lits[k] = uint32(litK), lits[1]
 					neg := litK.Negation()
 					wlist[neg] = append(wlist[neg], w2)
 					found = true
@@ -408,14 +571,14 @@ func (s *Solver) simplifyPropClauses(lit Lit, lvl decLevel) *Clause {
 				if firstStatus == Unsat {
 					copy(wl[j:], wl[i+1:]) // Keep remaining clauses
 					wlist[lit] = wl[:len(wl)-((i+1)-j)]
-					return c
+					return ref
 				}
-				s.propagateUnit(c, lvl, first)
+				s.propagateUnitRef(ref, lvl, first)
 			}
 		}
 	}
 	wlist[lit] = wl[:j]
-	return nil
+	return nullRef
 }
 
 // simplifyCardConstr simplifies a constraint of cardinality > 1, but with all weights = 1.

@@ -23,12 +23,15 @@ type Clause struct {
 	lbdValue uint32
 	activity float32
 	pbData   *pbData
+	ref      clauseRef
 }
 
 const (
 	learnedMask uint32 = 1 << 31
 	lockedMask  uint32 = 1 << 30
 	bothMasks   uint32 = learnedMask | lockedMask
+	deletedMask uint32 = 1 << 29
+	lbdMask     uint32 = (1 << 29) - 1
 )
 
 // NewClause returns a clause whose lits are given as an argument.

@@ -2,6 +2,7 @@ package solver
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -68,9 +69,9 @@ type Solver struct {
 	activity      []float64 // How often each var is involved in conflicts
 	polarity      []bool    // Preferred sign for each var
 	assumptions   []bool    // True iff the var's binding is assumed
-	// For each var, clause considered when it was unified
-	// If the var is not bound yet, or if it was bound by a decision, value is nil.
-	reason          []*Clause
+	// For each var, clauseRef considered when it was unified
+	// If the var is not bound yet, or if it was bound by a decision, value is nullRef.
+	reasonRef       []clauseRef
 	varQueue        queue
 	varInc          float64 // On each var bump, how big the increment should be
 	clauseInc       float32 // On each var bump, how big the increment should be
@@ -114,7 +115,7 @@ func New(problem *Problem) *Solver {
 		activity:        make([]float64, nbVars),
 		polarity:        make([]bool, nbVars),
 		assumptions:     make([]bool, nbVars),
-		reason:          make([]*Clause, nbVars),
+		reasonRef:       make([]clauseRef, nbVars),
 		varInc:          1.0,
 		clauseInc:       1.0,
 		lubyNextRestart: int(lubyConstant * luby(1)),
@@ -160,7 +161,7 @@ func (s *Solver) newVar(v Var) {
 			s.litVal = append(s.litVal, Indet, Indet)
 			s.activity = append(s.activity, 0.)
 			s.polarity = append(s.polarity, false)
-			s.reason = append(s.reason, nil)
+			s.reasonRef = append(s.reasonRef, nullRef)
 			s.trailBuf = append(s.trailBuf, 0)
 			s.learnSeen = append(s.learnSeen, 0)
 		}
@@ -258,14 +259,30 @@ func (s *Solver) clauseDecayActivity() {
 }
 
 // Bumps the given clause's activity.
-func (s *Solver) clauseBumpActivity(c *Clause) {
-	if c.Learned() {
-		c.activity += s.clauseInc
-		if c.activity > 1e30 { // Rescale to avoid overflow
-			for _, c2 := range s.wl.learned {
-				c2.activity *= 1e-30
+func (s *Solver) clauseBumpActivity(ref clauseRef) {
+	if ref >= firstClauseRef && ref&(binRefMask|pbRefMask) == 0 {
+		arena := s.wl.arena
+		if arena[ref]&learnedMask != 0 {
+			act := math.Float32frombits(arena[ref+1]) + s.clauseInc
+			arena[ref+1] = math.Float32bits(act)
+			if act > 1e30 { // Rescale to avoid overflow
+				for _, r := range s.wl.learned {
+					a := math.Float32frombits(arena[r+1]) * 1e-30
+					arena[r+1] = math.Float32bits(a)
+				}
+				s.clauseInc *= 1e-30
 			}
-			s.clauseInc *= 1e-30
+		}
+	} else if ref&pbRefMask != 0 {
+		c := s.wl.pbClauses[ref&refMask]
+		if c.Learned() {
+			c.activity += s.clauseInc
+			if c.activity > 1e30 {
+				for _, c2 := range s.wl.learnedPB {
+					c2.activity *= 1e-30
+				}
+				s.clauseInc *= 1e-30
+			}
 		}
 	}
 }
@@ -324,9 +341,9 @@ func (s *Solver) cleanupBindings(lvl decLevel) {
 		lit2 := s.trail[j]
 		v := lit2.Var()
 		s.unsetLit(lit2)
-		if s.reason[v] != nil {
-			s.reason[v].unlock()
-			s.reason[v] = nil
+		if s.reasonRef[v] != nullRef {
+			s.unlockRef(s.reasonRef[v])
+			s.reasonRef[v] = nullRef
 		}
 		s.polarity[v] = lit2.IsPositive()
 		if !s.varQueue.contains(int32(v)) {
@@ -366,7 +383,7 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 	}
 	for lit != -1 {
 		// log.Printf("picked %d at lvl %d", lit.Int(), lvl)
-		if conflict := s.unifyLiteral(lit, lvl); conflict == nil { // Pick new branch or restart
+		if conflict := s.unifyLiteral(lit, lvl); conflict == nullRef { // Pick new branch or restart
 			if s.lbdStats.mustRestart() {
 				s.lbdStats.clear()
 				s.cleanupBindings(1)
@@ -385,8 +402,8 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 				s.varDecay += 0.01
 			}
 			s.lbdStats.addConflict(len(s.trail))
-			learnt, unit := s.learnClause(conflict, lvl)
-			if learnt == nil { // Unit clause was learned: this lit is known for sure
+			learnt, unit, binOther := s.learnClause(conflict, lvl)
+			if learnt == nullRef && binOther == -1 { // Unit clause was learned: this lit is known for sure
 				if unit == -1 || (abs(s.model[unit.Var()]) == 1 && s.litStatus(unit) == Unsat) { // Top-level conflict
 					return s.setUnsat()
 				}
@@ -394,23 +411,40 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 				s.lbdStats.addLbd(1)
 				s.cleanupBindings(1)
 				s.addLearnedUnit(unit)
-				if conflict = s.unifyLiteral(unit, 1); conflict != nil { // top-level conflict
+				if conflict = s.unifyLiteral(unit, 1); conflict != nullRef { // top-level conflict
 					return s.setUnsat()
 				}
 				s.rebuildOrderHeap()
 				lit = s.chooseLit()
 				lvl = 2
-			} else {
-				if learnt.Len() == 2 {
-					s.Stats.NbBinaryLearned++
-				}
+			} else if learnt == nullRef { // Binary clause was learned: inline in wlistBin
+				s.Stats.NbBinaryLearned++
 				s.Stats.NbLearned++
-				s.lbdStats.addLbd(learnt.lbd())
-				s.addLearned(learnt)
-				lvl, lit = backtrackData(learnt, s.model)
+				s.wl.nbBinLearned++
+				s.lbdStats.addLbd(2)
+				s.watchBinary(unit, binOther)
+				if s.Certified {
+					cert := fmt.Sprintf("%d %d 0", unit.Int(), binOther.Int())
+					if s.CertChan == nil {
+						fmt.Printf("%s\n", cert)
+					} else {
+						s.CertChan <- cert
+					}
+				}
+				lvl = abs(s.model[binOther.Var()])
+				lit = unit
 				s.cleanupBindings(lvl)
-				s.reason[lit.Var()] = learnt
-				learnt.lock()
+				s.reasonRef[lit.Var()] = binRefMask | clauseRef(binOther)
+			} else {
+				s.Stats.NbLearned++
+				s.lbdStats.addLbd(int(s.wl.arena[learnt] & lbdMask))
+				s.addLearnedRef(learnt)
+				arena := s.wl.arena
+				lvl = abs(s.model[Lit(arena[learnt+4]).Var()])
+				lit = Lit(arena[learnt+3])
+				s.cleanupBindings(lvl)
+				s.reasonRef[lit.Var()] = learnt
+				s.lockRef(learnt)
 			}
 		}
 	}
@@ -421,7 +455,7 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 func (s *Solver) propagateAndSearchPB(lit Lit, lvl decLevel) Status {
 	for lit != -1 {
 		// log.Printf("picked %d at lvl %d", lit.Int(), lvl)
-		if conflict := s.unifyLiteral(lit, lvl); conflict == nil { // Pick new branch or restart
+		if conflict := s.unifyLiteral(lit, lvl); conflict == nullRef { // Pick new branch or restart
 			if s.Stats.NbConflicts >= s.lubyNextRestart {
 				s.lubyNextRestart += int(lubyConstant * luby(uint(s.Stats.NbRestarts)+2))
 				s.cleanupBindings(1)
@@ -435,14 +469,14 @@ func (s *Solver) propagateAndSearchPB(lit Lit, lvl decLevel) Status {
 			lvl++
 			lit = s.chooseLit()
 		} else { // Deal with conflict
-			for conflict != nil {
+			for conflict != nullRef {
 				// log.Printf("conflict: %s", conflict.PBString())
 				s.Stats.NbConflicts++
 				if s.Stats.NbConflicts%5_000 == 0 && s.varDecay < 0.95 {
 					s.varDecay += 0.01
 				}
 				s.lbdStats.addConflict(len(s.trail))
-				learnt, propagated, newLvl := s.cuttingPlanes(conflict, lvl)
+				learnt, propagated, newLvl := s.cuttingPlanes(s.clauseFromRef(conflict, -1), lvl)
 				// log.Printf("learnt=%v, propagated=%v, newLvl=%d", learnt, propagated, newLvl)
 				if newLvl == -1 { // Generated constraint is false
 					return s.setUnsat()
@@ -456,7 +490,7 @@ func (s *Solver) propagateAndSearchPB(lit Lit, lvl decLevel) Status {
 						s.lbdStats.addLbd(1)
 						s.cleanupBindings(1)
 						s.addLearnedUnit(unit)
-						if conflict = s.unifyLiteral(unit, 1); conflict != nil { // top-level conflict
+						if conflict = s.unifyLiteral(unit, 1); conflict != nullRef { // top-level conflict
 							return s.setUnsat()
 						}
 					}
@@ -465,15 +499,15 @@ func (s *Solver) propagateAndSearchPB(lit Lit, lvl decLevel) Status {
 					lvl = 2
 				} else {
 					s.Stats.NbLearned++
-					s.addLearned(learnt)
+					s.addLearnedPB(learnt)
 					learnt.lock()
 					lvl = newLvl
 					s.cleanupBindings(lvl)
 					for _, lit := range propagated {
-						s.reason[lit.Var()] = learnt
+						s.reasonRef[lit.Var()] = learnt.ref
 					}
 					conflict = s.unifyLiterals(propagated, lvl)
-					if conflict == nil {
+					if conflict == nullRef {
 						lit = s.chooseLit()
 						lvl++
 					}
@@ -574,7 +608,7 @@ func (s *Solver) Assume(lits []Lit) Status {
 		s.trail = append(s.trail, lit)
 	}
 	s.status = Indet
-	if confl := s.propagate(0, 1); confl != nil {
+	if confl := s.propagate(0, 1); confl != nullRef {
 		// Conflict after unit propagation
 		s.status = Unsat
 		return s.status
@@ -616,12 +650,16 @@ func (s *Solver) Enumerate(models chan []bool, stop chan struct{}) int {
 				s.propagateUnits(lits)
 			default:
 				c := NewClause(lits)
-				s.appendClause(c)
+				ref := s.appendClause(c)
 				lit = lits[len(lits)-1]
 				v := lit.Var()
 				lvl = abs(s.model[v]) - 1
 				s.cleanupBindings(lvl)
-				s.reason[v] = c // Must do it here because it won't be made by propagateAndSearch
+				if len(lits) == 2 {
+					s.reasonRef[v] = binRefMask | clauseRef(lits[0])
+				} else {
+					s.reasonRef[v] = ref
+				}
 				s.propagateAndSearch(lit, lvl)
 			}
 		}
@@ -685,12 +723,16 @@ func (s *Solver) CountModels() int {
 				s.propagateUnits(lits)
 			default:
 				c := NewClause(lits)
-				s.appendClause(c)
+				ref := s.appendClause(c)
 				lit = lits[len(lits)-1]
 				v := lit.Var()
 				lvl = abs(s.model[v]) - 1
 				s.cleanupBindings(lvl)
-				s.reason[v] = c // Must do it here because it won't be made by propagateAndSearch
+				if len(lits) == 2 {
+					s.reasonRef[v] = binRefMask | clauseRef(lits[0])
+				} else {
+					s.reasonRef[v] = ref
+				}
 				s.propagateAndSearch(lit, lvl)
 			}
 		}
@@ -708,8 +750,8 @@ func (s *Solver) decisionLits() []Lit {
 	lastLit := s.trail[len(s.trail)-1]
 	lvls := abs(s.model[lastLit.Var()])
 	lits := make([]Lit, lvls-1)
-	for i, r := range s.reason {
-		if lvl := abs(s.model[i]); r == nil && lvl > 1 {
+	for i, r := range s.reasonRef {
+		if lvl := abs(s.model[i]); r == nullRef && lvl > 1 {
 			if s.model[i] < 0 {
 				// lvl-2 : levels beside unit clauses start at 2, not 0 or 1!
 				lits[lvl-2] = IntToLit(int32(i + 1))
@@ -727,7 +769,7 @@ func (s *Solver) propagateUnits(units []Lit) {
 		s.Stats.NbUnitLearned++
 		s.cleanupBindings(1)
 		s.setLit(unit, 1)
-		if s.unifyLiteral(unit, 1) != nil {
+		if s.unifyLiteral(unit, 1) != nullRef {
 			s.status = Unsat
 			return
 		}
@@ -756,12 +798,23 @@ func (s *Solver) PBString() string {
 		}
 		minLine = fmt.Sprintf("min: %s ;\n", strings.Join(terms, " +"))
 	}
-	clauses := make([]string, len(s.wl.origClauses)+len(s.wl.learned))
-	for i, c := range s.wl.origClauses {
-		clauses[i] = c.PBString()
-	}
-	for i, c := range s.wl.learned {
-		clauses[i+len(s.wl.origClauses)] = c.PBString()
+	var clauses []string
+	if s.CuttingPlanes {
+		clauses = make([]string, len(s.wl.origClauses)+len(s.wl.learnedPB))
+		for i, c := range s.wl.origClauses {
+			clauses[i] = c.PBString()
+		}
+		for i, c := range s.wl.learnedPB {
+			clauses[i+len(s.wl.origClauses)] = c.PBString()
+		}
+	} else {
+		clauses = make([]string, len(s.wl.origClauses)+len(s.wl.learned))
+		for i, c := range s.wl.origClauses {
+			clauses[i] = c.PBString()
+		}
+		for i, ref := range s.wl.learned {
+			clauses[i+len(s.wl.origClauses)] = s.clauseFromRef(ref, -1).PBString()
+		}
 	}
 	for i := range len(s.model) {
 		switch s.model[i] {

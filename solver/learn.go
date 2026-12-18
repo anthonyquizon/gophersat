@@ -15,13 +15,48 @@ func (c *Clause) computeLbd(model Model) {
 	}
 }
 
+// computeLbdRef computes and sets LBD on an arena clause.
+func (s *Solver) computeLbdRef(ref clauseRef) {
+	arena := s.wl.arena
+	sz := arena[ref+2]
+	lbd := uint32(1)
+	curLvl := abs(s.model[Lit(arena[ref+3]).Var()])
+	for i := uint32(1); i < sz; i++ {
+		lit := Lit(arena[ref+3+i])
+		if lvl := abs(s.model[lit.Var()]); lvl != curLvl {
+			curLvl = lvl
+			lbd++
+		}
+	}
+	arena[ref] = (arena[ref] & ^lbdMask) | (lbd & lbdMask)
+}
+
 // addClauseLits is a helper function for learnClause.
 // It deals with lits from the conflict clause.
-func (s *Solver) addClauseLits(confl *Clause, lvl decLevel, seen []uint32, stamp, stampLvl uint32, lits []Lit) ([]Lit, int) {
+func (s *Solver) addClauseLits(confl clauseRef, lvl decLevel, seen []uint32, stamp, stampLvl uint32, lits []Lit) ([]Lit, int) {
 	nbLvl := 0
-	for _, l := range confl.lits {
+	if confl&pbRefMask != 0 {
+		for _, l := range s.wl.pbClauses[confl&refMask].lits {
+			if s.litStatus(l) != Unsat {
+				continue
+			}
+			v := l.Var()
+			s.varBumpActivity(v)
+			if abs(s.model[v]) == lvl {
+				seen[v] = stampLvl
+				nbLvl++
+			} else {
+				seen[v] = stamp
+				lits = append(lits, l)
+			}
+		}
+		return lits, nbLvl
+	}
+	arena := s.wl.arena
+	sz := arena[confl+2]
+	for i := uint32(0); i < sz; i++ {
+		l := Lit(arena[confl+3+i])
 		if s.litStatus(l) != Unsat {
-			// In clauses where cardinality > 1, some lits might be true in the conflict clause: ignore them
 			continue
 		}
 		v := l.Var()
@@ -37,11 +72,12 @@ func (s *Solver) addClauseLits(confl *Clause, lvl decLevel, seen []uint32, stamp
 	return lits, nbLvl
 }
 
-// learnClause creates a conflict clause and returns either:
-// - the clause itself, if its len is at least 2,
-// - a nil clause and a unit literal, if its len is exactly 1,
-// - a nil clause and -1, if the empty clause was learned.
-func (s *Solver) learnClause(confl *Clause, lvl decLevel) (learned *Clause, unit Lit) {
+// learnClause creates a conflict clause and returns:
+// - (ref, -1, -1) if a learned clause of len >= 3 was allocated in arena
+// - (nullRef, lits[0], lits[1]) if a binary clause was learned
+// - (nullRef, lits[0], -1) if a unit clause was learned
+// - (nullRef, -1, -1) if the empty clause was learned (top-level conflict).
+func (s *Solver) learnClause(confl clauseRef, lvl decLevel) (learned clauseRef, unit Lit, binOther Lit) {
 	s.clauseBumpActivity(confl)
 	if s.learnStamp >= math.MaxUint32-2 {
 		clear(s.learnSeen)
@@ -68,17 +104,14 @@ func (s *Solver) learnClause(confl *Clause, lvl decLevel) (learned *Clause, unit
 		if s.assumptions[v] {
 			// Now we only have assumed lits: this is a top-level conflict
 			s.learnLits = lits[:0]
-			return nil, -1
+			return nullRef, -1, -1
 		}
 		ptr--
 		nbLvl--
-		if reason := s.reason[v]; reason != nil {
-			s.clauseBumpActivity(reason)
-			for _, lit := range reason.lits {
-				if v2 := lit.Var(); seen[v2] < stamp {
-					if s.litStatus(lit) != Unsat { // In clauses where cardinality > 1, some lits might be true in the conflict clause: ignore them
-						continue
-					}
+		if reason := s.reasonRef[v]; reason != nullRef {
+			if reason&binRefMask != 0 {
+				lit := Lit(reason & ^binRefMask)
+				if v2 := lit.Var(); seen[v2] < stamp && s.litStatus(lit) == Unsat {
 					s.varBumpActivity(v2)
 					if abs(s.model[v2]) == lvl {
 						seen[v2] = stampLvl
@@ -86,6 +119,43 @@ func (s *Solver) learnClause(confl *Clause, lvl decLevel) (learned *Clause, unit
 					} else {
 						seen[v2] = stamp
 						lits = append(lits, lit)
+					}
+				}
+			} else if reason&pbRefMask != 0 {
+				s.clauseBumpActivity(reason)
+				for _, lit := range s.wl.pbClauses[reason&refMask].lits {
+					if v2 := lit.Var(); seen[v2] < stamp {
+						if s.litStatus(lit) != Unsat {
+							continue
+						}
+						s.varBumpActivity(v2)
+						if abs(s.model[v2]) == lvl {
+							seen[v2] = stampLvl
+							nbLvl++
+						} else {
+							seen[v2] = stamp
+							lits = append(lits, lit)
+						}
+					}
+				}
+			} else {
+				s.clauseBumpActivity(reason)
+				arena := s.wl.arena
+				sz := arena[reason+2]
+				for i := uint32(0); i < sz; i++ {
+					lit := Lit(arena[reason+3+i])
+					if v2 := lit.Var(); seen[v2] < stamp {
+						if s.litStatus(lit) != Unsat {
+							continue
+						}
+						s.varBumpActivity(v2)
+						if abs(s.model[v2]) == lvl {
+							seen[v2] = stampLvl
+							nbLvl++
+						} else {
+							seen[v2] = stamp
+							lits = append(lits, lit)
+						}
 					}
 				}
 			}
@@ -103,27 +173,44 @@ func (s *Solver) learnClause(confl *Clause, lvl decLevel) (learned *Clause, unit
 	sz := s.minimizeLearned(seen, stamp, lits)
 	s.learnLits = lits[:0]
 	if sz == 1 {
-		// fmt.Printf("learned unit %d, trail is %s\n", lits[0].Int(), s.trailString())
-		return nil, lits[0]
+		return nullRef, lits[0], -1
 	}
-	lits2 := make([]Lit, sz)
-	copy(lits2, lits[:sz])
-	learned = NewLearnedClause(lits2)
-	learned.computeLbd(s.model)
-	// fmt.Printf("learned clause %s, trail is %s\n", learned.CNF(), s.trailString())
-	return learned, -1
+	if sz == 2 {
+		return nullRef, lits[0], lits[1]
+	}
+	ref := s.wl.allocClause(lits[:sz], true)
+	s.computeLbdRef(ref)
+	return ref, -1, -1
 }
 
 // minimizeLearned reduces (if possible) the length of the learned clause and returns the size
 // of the new list of lits.
 func (s *Solver) minimizeLearned(seen []uint32, stamp uint32, learned []Lit) int {
 	sz := 1
+	arena := s.wl.arena
 	for i := 1; i < len(learned); i++ {
-		if reason := s.reason[learned[i].Var()]; reason == nil {
+		reason := s.reasonRef[learned[i].Var()]
+		if reason == nullRef {
 			learned[sz] = learned[i]
 			sz++
+		} else if reason&binRefMask != 0 {
+			lit := Lit(reason & ^binRefMask)
+			if seen[lit.Var()] < stamp {
+				learned[sz] = learned[i]
+				sz++
+			}
+		} else if reason&pbRefMask != 0 {
+			for _, lit := range s.wl.pbClauses[reason&refMask].lits {
+				if seen[lit.Var()] < stamp {
+					learned[sz] = learned[i]
+					sz++
+					break
+				}
+			}
 		} else {
-			for _, lit := range reason.lits {
+			cSz := arena[reason+2]
+			for k := uint32(0); k < cSz; k++ {
+				lit := Lit(arena[reason+3+k])
 				if seen[lit.Var()] < stamp {
 					learned[sz] = learned[i]
 					sz++
