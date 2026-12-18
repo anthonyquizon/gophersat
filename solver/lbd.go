@@ -5,6 +5,9 @@ const (
 	triggerRestartK  = 0.8
 	nbMaxTrail       = 5_000 // How many elements in queueTrail we consider; "Y" in papers about LBD.
 	postponeRestartT = 1.4
+	emaFastAlpha     = 1.0 / 32.0
+	emaSlowAlpha     = 1.0 / 8192.0
+	emaMinConflicts  = 50
 )
 
 type queueData struct {
@@ -19,8 +22,19 @@ type queueData struct {
 type lbdStats struct {
 	lbdData      queueData
 	trailData    queueData
-	recentVals   [nbMaxRecent]int // Last LBD values
-	recentTrails [nbMaxTrail]int  // Last trail lengths
+	recentVals     [nbMaxRecent]int // Last LBD values
+	recentTrails   [nbMaxTrail]int  // Last trail lengths
+	fastLbdEma     float64
+	slowLbdEma     float64
+	conflictsSince int
+}
+
+// mustRestartEMA is true when fast LBD EMA exceeds slow LBD EMA by 1/0.8 after minimum conflicts.
+func (l *lbdStats) mustRestartEMA() bool {
+	if l.conflictsSince < emaMinConflicts {
+		return false
+	}
+	return l.fastLbdEma*triggerRestartK > l.slowLbdEma
 }
 
 // mustRestart is true iff recent LBDs are much smaller on average than average of all LBDs.
@@ -61,6 +75,15 @@ func (l *lbdStats) addConflict(trailSz int) {
 // addLbd adds information about a recent learned clause's LBD.
 // TODO: this is very close to addConflicts's code, this should probably be rewritten/merged.
 func (l *lbdStats) addLbd(lbd int) {
+	f := float64(lbd)
+	if l.lbdData.totalNb == 0 {
+		l.fastLbdEma = f
+		l.slowLbdEma = f
+	} else {
+		l.fastLbdEma += emaFastAlpha * (f - l.fastLbdEma)
+		l.slowLbdEma += emaSlowAlpha * (f - l.slowLbdEma)
+	}
+	l.conflictsSince++
 	ld := &l.lbdData
 	ld.totalNb++
 	ld.totalSum += lbd
@@ -86,4 +109,5 @@ func (l *lbdStats) clear() {
 	l.lbdData.ptr = 0
 	l.lbdData.nbRecent = 0
 	l.lbdData.recentAvg = 0.0
+	l.conflictsSince = 0
 }

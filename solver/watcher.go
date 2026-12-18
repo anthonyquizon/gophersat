@@ -32,8 +32,10 @@ type watcherList struct {
 	wlistPb      [][]*Clause // For each literal, a list of PB or cardinality constraints.
 	wlistCardAMO [][]*Clause // For each literal, a list of cardinality constraints where card = length - 1, meaning any false literal propagates all others.
 	origClauses  []*Clause   // All the problem clauses (for PBString).
-	learned      []clauseRef // Learned propositional clauses in arena.
-	nbBinLearned int         // Number of inline binary learned clauses (never deleted, counted in reduceLearned).
+	learned      []clauseRef // Local learned clauses (LBD > 6) in arena.
+	learnedTier2 []clauseRef // Tier 2 learned clauses (3 <= LBD <= 6) in arena.
+	learnedCore  []clauseRef // Core learned clauses (LBD <= 2) in arena (never deleted).
+	nbBinLearned int         // Number of inline binary learned clauses (never deleted).
 	learnedPB    []*Clause   // Learned PB clauses (CuttingPlanes mode).
 	pbClauses    []*Clause   // PB/Card clauses indexed by (ref & refMask) when ref&pbRefMask != 0.
 	arena        []uint32    // Flat clause arena: [hdr, activityBits, len, lit0, lit1, ...]
@@ -266,34 +268,64 @@ func (s *Solver) unwatchPB(c *Clause) {
 	}
 }
 
-// reduceLearned removes a few learned clauses that are deemed useless.
+type tier2Sorter watcherList
+
+func (wl *tier2Sorter) Len() int { return len(wl.learnedTier2) }
+func (wl *tier2Sorter) Swap(i, j int) {
+	wl.learnedTier2[i], wl.learnedTier2[j] = wl.learnedTier2[j], wl.learnedTier2[i]
+}
+func (wl *tier2Sorter) Less(i, j int) bool {
+	ri := wl.learnedTier2[i]
+	rj := wl.learnedTier2[j]
+	return math.Float32frombits(wl.arena[ri+1]) < math.Float32frombits(wl.arena[rj+1])
+}
+
+// reduceLearned removes low-utility learned clauses from Local and (when oversized) Tier 2.
 func (s *Solver) reduceLearned() {
-	nbLearned := len(s.wl.learned)
-	if nbLearned == 0 {
-		return
-	}
-	sort.Sort(&s.wl)
-	length := (nbLearned + s.wl.nbBinLearned) / 2
 	arena := s.wl.arena
-	if length >= nbLearned || arena[s.wl.learned[length]]&lbdMask <= 3 { // Lots of good clauses, postpone reduction
+	if nbLocal := len(s.wl.learned); nbLocal > 0 {
+		sort.Sort(&s.wl)
+		limit := nbLocal / 2
+		j := 0
+		for i := range nbLocal {
+			ref := s.wl.learned[i]
+			hdr := arena[ref]
+			if i < limit && hdr&bothMasks != bothMasks {
+				s.Stats.NbDeleted++
+				s.unwatchClauseRef(ref)
+				arena[ref] = hdr | deletedMask
+				s.wl.deadWords += 3 + int(arena[ref+2])
+			} else {
+				s.wl.learned[j] = ref
+				j++
+			}
+		}
+		s.wl.learned = s.wl.learned[:j]
+	}
+
+	if nbTier2 := len(s.wl.learnedTier2); nbTier2 > s.wl.nbMax {
+		t2 := (*tier2Sorter)(&s.wl)
+		sort.Sort(t2)
+		limit := nbTier2 / 4
+		j := 0
+		for i := range nbTier2 {
+			ref := s.wl.learnedTier2[i]
+			hdr := arena[ref]
+			if i < limit && hdr&bothMasks != bothMasks {
+				s.Stats.NbDeleted++
+				s.unwatchClauseRef(ref)
+				arena[ref] = hdr | deletedMask
+				s.wl.deadWords += 3 + int(arena[ref+2])
+			} else {
+				s.wl.learnedTier2[j] = ref
+				j++
+			}
+		}
+		s.wl.learnedTier2 = s.wl.learnedTier2[:j]
+	} else if len(s.wl.learnedTier2) > 0 && len(s.wl.learned) == 0 {
 		s.postponeNbMax()
 	}
-	limit := min(length, nbLearned)
-	j := 0
-	for i := range nbLearned {
-		ref := s.wl.learned[i]
-		hdr := arena[ref]
-		if i < limit && hdr&lbdMask > 2 && hdr&bothMasks != bothMasks {
-			s.Stats.NbDeleted++
-			s.unwatchClauseRef(ref)
-			arena[ref] = hdr | deletedMask
-			s.wl.deadWords += 3 + int(arena[ref+2])
-		} else {
-			s.wl.learned[j] = ref
-			j++
-		}
-	}
-	s.wl.learned = s.wl.learned[:j]
+
 	if s.wl.deadWords*2 > len(s.wl.arena) {
 		s.compactArena()
 	}
@@ -325,9 +357,15 @@ func (s *Solver) compactArena() {
 		read += words
 	}
 
-	// Remap learned refs
+	// Remap learned refs across all tiers
 	for i, oldRef := range s.wl.learned {
 		s.wl.learned[i] = clauseRef(arena[oldRef+1])
+	}
+	for i, oldRef := range s.wl.learnedTier2 {
+		s.wl.learnedTier2[i] = clauseRef(arena[oldRef+1])
+	}
+	for i, oldRef := range s.wl.learnedCore {
+		s.wl.learnedCore[i] = clauseRef(arena[oldRef+1])
 	}
 	// Remap watchers
 	for _, wl := range s.wl.wlist {
@@ -379,8 +417,15 @@ func (s *Solver) reduceLearnedPB() {
 
 // Adds the given learned clause ref and updates watchers.
 func (s *Solver) addLearnedRef(ref clauseRef) {
-	s.wl.learned = append(s.wl.learned, ref)
 	arena := s.wl.arena
+	lbd := arena[ref] & lbdMask
+	if lbd <= 2 {
+		s.wl.learnedCore = append(s.wl.learnedCore, ref)
+	} else if lbd <= 6 {
+		s.wl.learnedTier2 = append(s.wl.learnedTier2, ref)
+	} else {
+		s.wl.learned = append(s.wl.learned, ref)
+	}
 	first := Lit(arena[ref+3])
 	second := Lit(arena[ref+4])
 	s.wl.wlist[first.Negation()] = append(s.wl.wlist[first.Negation()], watcher{other: second, ref: ref})

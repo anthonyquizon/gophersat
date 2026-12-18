@@ -89,7 +89,27 @@ type Solver struct {
 	learnSeen       []uint32     // Stamp-based seen array for learnClause
 	learnStamp      uint32       // Current stamp for learnSeen
 	learnLits       []Lit        // Reusable buffer for learned clause literals
+	minCache        []uint32     // Stamp-based cache for recursive clause minimization
+	minStamp        uint32       // Current stamp for minCache
+	minStack        []Var        // Reusable DFS stack for recursive clause minimization
+	minClear        []Var        // Reusable rollback list for recursive clause minimization
 	sorter          clauseSorter // Reusable sorter for learned clause literals
+	vmtf            vmtfQueue    // O(1) Move-to-Front decision queue for focused mode
+	stableMode      bool         // False = focused mode (VMTF + EMA restarts), True = stable mode (VSIDS + Luby + target phases)
+	modeInterval    int          // Conflicts between mode switches
+	nextModeSwitch  int          // Conflict threshold for next mode switch
+	targetPhase     []bool       // Best phases seen on the longest conflict-free trail
+	bestTrailLen    int          // Longest trail length observed so far
+	rephaseCount    int          // Number of rephasing cycles performed
+	nextRephase     int          // Conflict threshold for next rephase
+	rngState        uint64       // Deterministic PRNG state for rephasing
+	vivifyBuf       []Lit        // Scratch buffer for vivification
+	vivifyNew       []Lit        // Scratch buffer for vivified literals
+	nextInprocess   int          // Conflict threshold for next inprocessing pass
+	bveDone         bool         // True once BVE preprocessing has run
+	incremental     bool         // True if Assume or AppendClause has been called
+	eliminated      []bool       // True iff variable was eliminated by BVE
+	witnesses       []bveWitness // Reconstruction stack for BVE-eliminated variables
 }
 
 // New makes a solver, given a number of variables and a set of clauses.
@@ -127,6 +147,17 @@ func New(problem *Problem) *Solver {
 		pbSetBuf2:       make([]int, nbVars),
 		learnSeen:       make([]uint32, nbVars),
 		learnLits:       make([]Lit, 0, 128),
+		minCache:        make([]uint32, nbVars),
+		minStack:        make([]Var, 0, 64),
+		minClear:        make([]Var, 0, 64),
+		vmtf:            newVmtfQueue(nbVars),
+		stableMode:      true,
+		modeInterval:    5_000,
+		nextModeSwitch:  5_000,
+		targetPhase:     make([]bool, nbVars),
+		nextRephase:     10_000,
+		rngState:        0x9e3779b97f4a7c15,
+		nextInprocess:   4_000,
 	}
 	s.resetOptimPolarity()
 	s.initOptimActivity()
@@ -164,6 +195,9 @@ func (s *Solver) newVar(v Var) {
 			s.reasonRef = append(s.reasonRef, nullRef)
 			s.trailBuf = append(s.trailBuf, 0)
 			s.learnSeen = append(s.learnSeen, 0)
+			s.minCache = append(s.minCache, 0)
+			s.targetPhase = append(s.targetPhase, false)
+			s.vmtf.addVar(i)
 		}
 		s.varQueue = newQueue(s.activity)
 		s.addVarWatcherList(v)
@@ -248,7 +282,9 @@ func (s *Solver) varBumpActivity(v Var) {
 		scaleFloat64(s.activity, 1e-100)
 		s.varInc *= 1e-100
 	}
-	if s.varQueue.contains(int32(v)) {
+	if !s.stableMode && !s.Optim() && !s.CuttingPlanes {
+		s.vmtf.bump(v, s.model)
+	} else if s.varQueue.contains(int32(v)) {
 		s.varQueue.decrease(int32(v))
 	}
 }
@@ -267,6 +303,14 @@ func (s *Solver) clauseBumpActivity(ref clauseRef) {
 			arena[ref+1] = math.Float32bits(act)
 			if act > 1e30 { // Rescale to avoid overflow
 				for _, r := range s.wl.learned {
+					a := math.Float32frombits(arena[r+1]) * 1e-30
+					arena[r+1] = math.Float32bits(a)
+				}
+				for _, r := range s.wl.learnedTier2 {
+					a := math.Float32frombits(arena[r+1]) * 1e-30
+					arena[r+1] = math.Float32bits(a)
+				}
+				for _, r := range s.wl.learnedCore {
 					a := math.Float32frombits(arena[r+1]) * 1e-30
 					arena[r+1] = math.Float32bits(a)
 				}
@@ -290,6 +334,14 @@ func (s *Solver) clauseBumpActivity(ref clauseRef) {
 // Chooses an unbound literal to be tested, or -1
 // if all the variables are already bound.
 func (s *Solver) chooseLit() Lit {
+	if !s.stableMode && !s.Optim() && !s.CuttingPlanes {
+		v := s.vmtf.chooseVar(s.model)
+		if v == -1 {
+			return Lit(-1)
+		}
+		s.Stats.NbDecisions++
+		return v.SignedLit(!s.polarity[v])
+	}
 	v := Var(-1)
 	for v == -1 && !s.varQueue.empty() {
 		if v2 := Var(s.varQueue.removeMin()); s.model[v2] == 0 { // Ignore already bound vars
@@ -301,6 +353,42 @@ func (s *Solver) chooseLit() Lit {
 	}
 	s.Stats.NbDecisions++
 	return v.SignedLit(!s.polarity[v])
+}
+
+func (s *Solver) updateTargetPhase() {
+	if len(s.trail) > s.bestTrailLen {
+		s.bestTrailLen = len(s.trail)
+		for _, lit := range s.trail {
+			s.targetPhase[lit.Var()] = lit.IsPositive()
+		}
+	}
+}
+
+func (s *Solver) rephase() {
+	switch s.rephaseCount % 4 {
+	case 0:
+		if s.bestTrailLen > 0 {
+			copy(s.polarity, s.targetPhase)
+		}
+	case 1:
+		for i := range s.polarity {
+			s.polarity[i] = !s.polarity[i]
+		}
+	case 2:
+		clear(s.polarity)
+	case 3:
+		x := s.rngState
+		for i := range s.polarity {
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			s.polarity[i] = (x & 1) == 0
+		}
+		s.rngState = x
+	}
+	if s.rephaseCount%8 == 7 {
+		s.bestTrailLen = 0
+	}
 }
 
 type number interface {
@@ -346,6 +434,7 @@ func (s *Solver) cleanupBindings(lvl decLevel) {
 			s.reasonRef[v] = nullRef
 		}
 		s.polarity[v] = lit2.IsPositive()
+		s.vmtf.unassign(v)
 		if !s.varQueue.contains(int32(v)) {
 			toInsert = append(toInsert, int(v))
 			s.varQueue.insert(int32(v))
@@ -384,9 +473,24 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 	for lit != -1 {
 		// log.Printf("picked %d at lvl %d", lit.Int(), lvl)
 		if conflict := s.unifyLiteral(lit, lvl); conflict == nullRef { // Pick new branch or restart
-			if s.lbdStats.mustRestart() {
+			if !s.Optim() && !s.CuttingPlanes {
+				s.updateTargetPhase()
+			}
+			var shouldRestart bool
+			if s.stableMode {
+				shouldRestart = s.lbdStats.mustRestart()
+			} else {
+				shouldRestart = s.lbdStats.mustRestartEMA()
+			}
+			if shouldRestart {
 				s.lbdStats.clear()
 				s.cleanupBindings(1)
+				if !s.Optim() && !s.CuttingPlanes && s.Stats.NbConflicts >= s.nextInprocess {
+					s.nextInprocess = s.Stats.NbConflicts + 4_000
+					if !s.vivify() || !s.probeLiterals() {
+						return Unsat
+					}
+				}
 				return Indet
 			}
 			if s.Stats.NbConflicts >= s.wl.idxReduce*s.wl.nbMax {
@@ -400,6 +504,22 @@ func (s *Solver) propagateAndSearch(lit Lit, lvl decLevel) Status {
 			s.Stats.NbConflicts++
 			if s.Stats.NbConflicts%5_000 == 0 && s.varDecay < 0.95 {
 				s.varDecay += 0.01
+			}
+			if !s.Optim() && !s.CuttingPlanes {
+				if s.Stats.NbConflicts >= s.nextRephase {
+					s.rephase()
+					s.rephaseCount++
+					s.nextRephase = s.Stats.NbConflicts + (s.rephaseCount+1)*10_000
+				}
+				if s.Stats.NbConflicts >= s.nextModeSwitch {
+					s.stableMode = !s.stableMode
+					s.modeInterval += 1_000
+					s.nextModeSwitch = s.Stats.NbConflicts + s.modeInterval
+					if s.stableMode {
+						s.rebuildOrderHeap()
+					}
+					s.lbdStats.clear()
+				}
 			}
 			s.lbdStats.addConflict(len(s.trail))
 			learnt, unit, binOther := s.learnClause(conflict, lvl)
@@ -547,6 +667,9 @@ func (s *Solver) Solve() Status {
 	s.status = Indet
 	//s.lbdStats.clear()
 	s.localNbRestarts = 0
+	if !s.preprocessBVE() {
+		return Unsat
+	}
 	var end chan struct{}
 	if s.Verbose {
 		end = make(chan struct{})
@@ -584,6 +707,9 @@ func (s *Solver) Solve() Status {
 		}
 	}
 	if s.status == Sat {
+		if len(s.witnesses) > 0 {
+			s.reconstructModel()
+		}
 		s.lastModel = make(Model, len(s.model))
 		copy(s.lastModel, s.model)
 	}
@@ -597,6 +723,8 @@ func (s *Solver) Solve() Status {
 // Assume adds unit literals to the solver.
 // This is useful when calling the solver several times, e.g to keep it "hot" while removing clauses.
 func (s *Solver) Assume(lits []Lit) Status {
+	s.incremental = true
+	s.restoreBVE()
 	s.cleanupBindings(0)
 	s.trail = s.trail[:0]
 	s.assumptions = make([]bool, s.nbVars)
@@ -808,12 +936,24 @@ func (s *Solver) PBString() string {
 			clauses[i+len(s.wl.origClauses)] = c.PBString()
 		}
 	} else {
-		clauses = make([]string, len(s.wl.origClauses)+len(s.wl.learned))
-		for i, c := range s.wl.origClauses {
-			clauses[i] = c.PBString()
+		totalLearned := len(s.wl.learnedCore) + len(s.wl.learnedTier2) + len(s.wl.learned)
+		clauses = make([]string, len(s.wl.origClauses)+totalLearned)
+		idx := 0
+		for _, c := range s.wl.origClauses {
+			clauses[idx] = c.PBString()
+			idx++
 		}
-		for i, ref := range s.wl.learned {
-			clauses[i+len(s.wl.origClauses)] = s.clauseFromRef(ref, -1).PBString()
+		for _, ref := range s.wl.learnedCore {
+			clauses[idx] = s.clauseFromRef(ref, -1).PBString()
+			idx++
+		}
+		for _, ref := range s.wl.learnedTier2 {
+			clauses[idx] = s.clauseFromRef(ref, -1).PBString()
+			idx++
+		}
+		for _, ref := range s.wl.learned {
+			clauses[idx] = s.clauseFromRef(ref, -1).PBString()
+			idx++
 		}
 	}
 	for i := range len(s.model) {
@@ -830,6 +970,8 @@ func (s *Solver) PBString() string {
 // AppendClause appends a new clause to the set of clauses.
 // This is not a learned clause, but a clause that is part of the problem added afterwards (during model counting, for instance).
 func (s *Solver) AppendClause(clause *Clause) {
+	s.incremental = true
+	s.restoreBVE()
 	s.cleanupBindings(1)
 	card := clause.Cardinality()
 	minW := 0

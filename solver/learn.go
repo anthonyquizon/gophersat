@@ -183,41 +183,111 @@ func (s *Solver) learnClause(confl clauseRef, lvl decLevel) (learned clauseRef, 
 	return ref, -1, -1
 }
 
-// minimizeLearned reduces (if possible) the length of the learned clause and returns the size
-// of the new list of lits.
+// minimizeLearned reduces (if possible) the length of the learned clause using
+// recursive implication-graph minimization and returns the size of the new list of lits.
 func (s *Solver) minimizeLearned(seen []uint32, stamp uint32, learned []Lit) int {
+	if len(learned) <= 2 {
+		return len(learned)
+	}
+	if s.minStamp >= math.MaxUint32-2 {
+		clear(s.minCache)
+		s.minStamp = 0
+	}
+	s.minStamp += 2
+	minRed := s.minStamp
+	minKeep := minRed + 1
+
+	var abstractLevels uint64
+	for _, l := range learned[1:] {
+		abstractLevels |= 1 << (uint(abs(s.model[l.Var()])) & 63)
+	}
+
 	sz := 1
-	arena := s.wl.arena
 	for i := 1; i < len(learned); i++ {
-		reason := s.reasonRef[learned[i].Var()]
-		if reason == nullRef {
+		v := learned[i].Var()
+		if s.reasonRef[v] == nullRef || !s.litRedundant(v, abstractLevels, seen, stamp, minRed, minKeep) {
 			learned[sz] = learned[i]
 			sz++
-		} else if reason&binRefMask != 0 {
-			lit := Lit(reason & ^binRefMask)
-			if seen[lit.Var()] < stamp {
-				learned[sz] = learned[i]
-				sz++
+		}
+	}
+	return sz
+}
+
+func (s *Solver) litRedundant(startV Var, abstractLevels uint64, seen []uint32, stamp, minRed, minKeep uint32) bool {
+	stack := append(s.minStack[:0], startV)
+	toClear := s.minClear[:0]
+	minCache := s.minCache
+	arena := s.wl.arena
+	steps := 0
+
+	checkLit := func(lit Lit) (ok bool) {
+		v2 := lit.Var()
+		if seen[v2] >= stamp || minCache[v2] == minRed {
+			return true
+		}
+		lvl2 := abs(s.model[v2])
+		if lvl2 <= 1 && s.reasonRef[v2] == nullRef && !s.assumptions[v2] {
+			return true
+		}
+		if s.reasonRef[v2] == nullRef || minCache[v2] == minKeep || (abstractLevels&(1<<(uint(lvl2)&63))) == 0 || steps >= 500 {
+			return false
+		}
+		minCache[v2] = minRed
+		toClear = append(toClear, v2)
+		stack = append(stack, v2)
+		steps++
+		return true
+	}
+
+	for len(stack) > 0 {
+		v := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		reason := s.reasonRef[v]
+		if reason&binRefMask != 0 {
+			if !checkLit(Lit(reason & ^binRefMask)) {
+				for _, cv := range toClear {
+					minCache[cv] = 0
+				}
+				minCache[startV] = minKeep
+				s.minStack = stack[:0]
+				s.minClear = toClear[:0]
+				return false
 			}
 		} else if reason&pbRefMask != 0 {
 			for _, lit := range s.wl.pbClauses[reason&refMask].lits {
-				if seen[lit.Var()] < stamp {
-					learned[sz] = learned[i]
-					sz++
-					break
+				if lit.Var() == v {
+					continue
+				}
+				if !checkLit(lit) {
+					for _, cv := range toClear {
+						minCache[cv] = 0
+					}
+					minCache[startV] = minKeep
+					s.minStack = stack[:0]
+					s.minClear = toClear[:0]
+					return false
 				}
 			}
 		} else {
 			cSz := arena[reason+2]
 			for k := uint32(0); k < cSz; k++ {
 				lit := Lit(arena[reason+3+k])
-				if seen[lit.Var()] < stamp {
-					learned[sz] = learned[i]
-					sz++
-					break
+				if lit.Var() == v {
+					continue
+				}
+				if !checkLit(lit) {
+					for _, cv := range toClear {
+						minCache[cv] = 0
+					}
+					minCache[startV] = minKeep
+					s.minStack = stack[:0]
+					s.minClear = toClear[:0]
+					return false
 				}
 			}
 		}
 	}
-	return sz
+	s.minStack = stack[:0]
+	s.minClear = toClear[:0]
+	return true
 }
